@@ -2,7 +2,7 @@ const { chromium } = require('playwright');
 
 const CONFIG = {
   baseUrl: 'https://sabarimalaonline.org/',
-  headless: false,
+  headless: process.env.HEADLESS !== 'false',
   maxRounds: 3,
   maxEditAttempts: 3,
   actionTimeout: 10000,
@@ -255,7 +255,7 @@ async function handleWishlistOnSessionStart(page, checkSlotAvailable, proceedToB
   return await proceedToBooking();
 }
 
-// --- Hook these into your existing bot.js flows ---
+// --- Hook these into your existing site-specific steps ---
 
 async function loginAndNavigateToBooking(page, credentials) {
   await page.goto(CONFIG.baseUrl, { waitUntil: 'domcontentloaded', timeout: CONFIG.navTimeout });
@@ -269,25 +269,31 @@ async function checkSlotAvailable(page) {
   return false;
 }
 
-async function runBookingFlow(page, pilgrims) {
+async function runBookingFlow(page, pilgrims, shouldStop) {
   log('Booking page elements are stable. Starting checks.');
   log('--- STARTING DATE CHECK LOOP (Dynamic Month/Year Navigation) ---');
   // TODO: Insert your existing date check, route selection, wishlist add, and checkout logic here
-  // If site returns "You cannot make transaction until you avail previous booking", throw an error
-  // with message containing "avail previous booking" so the round handler can trigger editPilgrimToVoterId.
   return { bookedAll: true, failedRowIndex: null };
 }
 
-async function runBot(pilgrims, credentials) {
+async function runBot(pilgrims = [], credentials = {}, shouldStop = () => false) {
   let remainingRows = pilgrims.map((_, idx) => idx);
   let bookedCount = 0;
 
   for (let round = 1; round <= CONFIG.maxRounds && remainingRows.length > 0; round++) {
+    if (shouldStop()) {
+      log('Bot stopped before starting next round.');
+      break;
+    }
+
     log(`######## SESSION ${round}: opening a fresh browser, login starts from scratch ########`);
     log(`==================== ROUND ${round} ====================`);
     log(`Pilgrims to book now (rows): ${remainingRows.map((r) => r + 1).join(', ')}`);
 
-    const browser = await chromium.launch({ headless: CONFIG.headless });
+    const browser = await chromium.launch({
+      headless: CONFIG.headless,
+      args: ['--no-sandbox', '--disable-setuid-sandbox'],
+    });
     const context = await browser.newContext();
     const page = await context.newPage();
 
@@ -297,7 +303,7 @@ async function runBot(pilgrims, credentials) {
       const result = await handleWishlistOnSessionStart(
         page,
         () => checkSlotAvailable(page),
-        () => runBookingFlow(page, pilgrims)
+        () => runBookingFlow(page, pilgrims, shouldStop)
       );
 
       if (result && result.bookedAll) {
@@ -315,10 +321,12 @@ async function runBot(pilgrims, credentials) {
 
         for (let attempt = 1; attempt <= CONFIG.maxEditAttempts; attempt++) {
           try {
-            log(`🛠 Changing pilgrim details (Photo ID -> new Voter ID) of rows: ${targetRowIdx + 1} (edit ${attempt}/${CONFIG.maxEditAttempts})`);
+            log(
+              `🛠 Changing pilgrim details (Photo ID -> new Voter ID) of rows: ${targetRowIdx + 1} (edit ${attempt}/${CONFIG.maxEditAttempts})`
+            );
             await editPilgrimToVoterId(page, {
               rowIndex: targetRowIdx,
-              voterIdNumber: pilgrims[targetRowIdx].voterIdNumber,
+              voterIdNumber: pilgrims[targetRowIdx]?.voterIdNumber || '',
             });
             edited = true;
             break;
@@ -328,7 +336,11 @@ async function runBot(pilgrims, credentials) {
         }
 
         if (!edited) {
-          log(`📊 STATUS: Booked ${bookedCount}/${pilgrims.length} | Remaining: ${remainingRows.map((r) => `row ${r + 1}`).join(', ')} | Last site message: "${msg}" -> Edit failed`);
+          log(
+            `📊 STATUS: Booked ${bookedCount}/${pilgrims.length} | Remaining: ${remainingRows
+              .map((r) => `row ${r + 1}`)
+              .join(', ')} | Last site message: "${msg}" -> Edit failed`
+          );
         }
       }
 
@@ -337,9 +349,35 @@ async function runBot(pilgrims, credentials) {
       await browser.close().catch(() => {});
     }
   }
+
+  return { bookedCount, remainingRows };
+}
+
+/**
+ * Factory expected by server.js: runner: createBot(id)
+ */
+function createBot(botId) {
+  let stopRequested = false;
+
+  return {
+    id: botId,
+    async start(pilgrims = [], credentials = {}) {
+      stopRequested = false;
+      log(`Bot "${botId}" started.`);
+      return await runBot(pilgrims, credentials, () => stopRequested);
+    },
+    async stop() {
+      stopRequested = true;
+      log(`Bot "${botId}" stop requested.`);
+    },
+    isStopRequested() {
+      return stopRequested;
+    },
+  };
 }
 
 module.exports = {
+  createBot,
   runBot,
   editPilgrimToVoterId,
   handleWishlistOnSessionStart,

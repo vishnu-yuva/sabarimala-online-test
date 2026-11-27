@@ -354,6 +354,9 @@ function createBot(botId) {
 
     // How many times to click "Add to Wishlist" if the Proceed popup does not appear.
     const ADD_TO_WISHLIST_ATTEMPTS = 3;
+    // The site books at most 5 pilgrims at a time ("Others (Upto 5 Pilgrims)"). With more pilgrims than that, each round
+    // books up to 5 (or fewer if the slot has fewer seats) and the next round takes the next ones.
+    const MAX_PILGRIMS_PER_BOOKING = 5;
 
     // --- Booking success check ---
     // A round counts as BOOKED ONLY when the "Booking Confirmation" popup appears after the final
@@ -793,19 +796,22 @@ function createBot(botId) {
 
         // Route + slot. The slot's availability decides how many pilgrims we can book now.
         setStep(`Round ${progress.round}: selecting route and time slot`);
-        const slot = await selectRouteAndSlot(page, remaining.length);
+        const slot = await selectRouteAndSlot(page, Math.min(remaining.length, MAX_PILGRIMS_PER_BOOKING));
         if (!slot.ok) {
             throw new Error('Failed to select a slot after route selection.');
         }
 
-        const countThisRound = Math.min(slot.availability, remaining.length);
+        const countThisRound = Math.min(slot.availability, remaining.length, MAX_PILGRIMS_PER_BOOKING);
         const rowsThisRound = remaining.slice(0, countThisRound);
         lastSlot = slot.time || '';
         setStatus(rowsThisRound, 'booking', { slot: lastSlot, date: lastDate });
         setStep(`Round ${progress.round}: booking ${rowsThisRound.length} pilgrim(s) in slot ${lastSlot || '?'}`);
 
         if (countThisRound < remaining.length) {
-            console.log(`ℹ️ Only ${slot.availability} seat(s) available but ${remaining.length} pilgrim(s) remain. Booking ${countThisRound} now, the rest in the next round.`);
+            const why = slot.availability < Math.min(remaining.length, MAX_PILGRIMS_PER_BOOKING)
+                ? `only ${slot.availability} seat(s) available`
+                : `at most ${MAX_PILGRIMS_PER_BOOKING} pilgrims can be booked at a time (${slot.availability} seat(s) available)`;
+            console.log(`ℹ️ ${remaining.length} pilgrim(s) remain, but ${why}. Booking ${countThisRound} now (rows ${rowsThisRound.join(', ')}), the next ones in the next round.`);
         } else {
             console.log(`ℹ️ Enough seats (${slot.availability}) for all ${remaining.length} remaining pilgrim(s).`);
         }
@@ -978,7 +984,7 @@ function createBot(botId) {
         }
 
         console.log('✅ Slot is available for the wishlist item. Clicking "Proceed" in the wishlist.');
-        const count = Number.isNaN(wlPilgrims) || wlPilgrims < 1 ? remaining.length : Math.min(wlPilgrims, remaining.length);
+        const count = Number.isNaN(wlPilgrims) || wlPilgrims < 1 ? Math.min(remaining.length, MAX_PILGRIMS_PER_BOOKING) : Math.min(wlPilgrims, remaining.length, MAX_PILGRIMS_PER_BOOKING);
         const rows = remaining.slice(0, count);
         lastDate = `${matchedDate.label} ${matchedDate.year}`; lastSlot = wlTime;
         setStatus(rows, 'booking', { slot: lastSlot, date: lastDate });

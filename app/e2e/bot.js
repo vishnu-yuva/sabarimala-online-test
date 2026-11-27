@@ -10,6 +10,14 @@ const fs = require('fs');
 const MB = 1024 * 1024;
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** Keeps the debug/ folder small (8+ bots would fill the disk with screenshots): only the newest `keep` files stay. */
+function pruneDebugFolder(keep) {
+    try {
+        const files = fs.readdirSync('debug').map((f) => ({ f, t: fs.statSync(`debug/${f}`).mtimeMs })).sort((a, b) => b.t - a.t);
+        files.slice(keep).forEach((x) => { try { fs.unlinkSync(`debug/${x.f}`); } catch (e) { /* ignore */ } });
+    } catch (e) { /* no folder yet */ }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Built for a SMALL server (e.g. 1 GB RAM) running many bots at once.
 //
@@ -84,7 +92,7 @@ function memoryInfo() {
 // ---- how many browser sessions may be open at once ----
 const MIN_FREE_MB = Number(process.env.MIN_FREE_MB) || 110;
 const MAX_SESSIONS = Number(process.env.MAX_BROWSER_SESSIONS)
-    || Math.max(1, Math.min(30, Math.floor((memoryInfo().limitMB - 250) / 80))); // ~250 MB for Node + Chromium itself, ~80 MB per session
+    || Math.max(8, Math.min(30, Math.floor((memoryInfo().limitMB - 250) / 80))); // at least 8 bots at once; ~250 MB for Node + Chromium, ~80 MB per session
 let sessionsActive = 0;
 let sessionsWaiting = 0;
 
@@ -141,7 +149,20 @@ async function staggerOpen() {
 }
 
 // ---- the one shared Chromium ----
+// Chromium slowly grows over many hours. When every bot is idle (waiting out a cool-down) and the browser is
+// older than BROWSER_RECYCLE_MS, it is closed; the next session starts a fresh, small one.
+const BROWSER_RECYCLE_MS = (Number(process.env.BROWSER_RECYCLE_MIN) || 30) * 60 * 1000;
 const sharedBrowsers = new Map(); // "headless|chrome" -> { browser } or { launching }
+
+setInterval(() => {
+    if (sessionsActive > 0 || sessionsWaiting > 0 || liveSessions.size > 0) return;
+    for (const [key, e] of sharedBrowsers) {
+        if (e.browser && Date.now() - e.startedAt > BROWSER_RECYCLE_MS) {
+            sharedBrowsers.delete(key); // removed first, so the next session launches a new one
+            e.browser.close().catch(() => {});
+        }
+    }
+}, 60000).unref();
 
 async function getSharedBrowser(headless, useInstalledChrome) {
     const key = `${headless ? 'headless' : 'window'}|${useInstalledChrome ? 'chrome' : 'chromium'}`;
@@ -157,7 +178,7 @@ async function getSharedBrowser(headless, useInstalledChrome) {
             const cur = sharedBrowsers.get(key);
             if (cur && cur.browser === browser) sharedBrowsers.delete(key); // crashed: the next session relaunches it
         });
-        sharedBrowsers.set(key, { browser });
+        sharedBrowsers.set(key, { browser, startedAt: Date.now() });
         return browser;
     })();
     sharedBrowsers.set(key, { launching });
@@ -225,6 +246,7 @@ function createBot(botId) {
         logSummary();
     };
     let slotApiDiagnostics = [];
+    let wishlistTouched = false; // "Add to Wishlist" succeeded earlier: after a restart the wishlist is checked MORE patiently
 
     // Set these as environment variables, or replace the placeholders below.
     //   Windows (cmd):        set SABARI_USER=xxxx && set SABARI_PASS=xxxx && node uthai.js
@@ -371,6 +393,7 @@ function createBot(botId) {
             // Keep the path for failures and for wishlist calls, so the log shows exactly what failed.
             if (status === 'failed' || status >= 400 || /wish/i.test(u.pathname)) where = u.hostname + u.pathname;
         } catch (e) { /* keep host only */ }
+        if (/addToWishlist/i.test(url) && String(status).startsWith('2')) wishlistTouched = true; // an item may now sit in the wishlist
         slotApiDiagnostics.push(`${method} ${where} ${status}`);
         if (slotApiDiagnostics.length > 30) slotApiDiagnostics.shift();
     };
@@ -1002,12 +1025,24 @@ function createBot(botId) {
      * clears it and confirms the popup. Does nothing when the wishlist is empty.
      */
     async function describeWishlist(page, when) {
-        const html = await page.locator('#wishlist-box').first().evaluate((el) => el.outerHTML, undefined, { timeout: 1500 })
-            .then((t) => t.replace(/\s+/g, ' ').slice(0, 300))
-            .catch(() => 'no #wishlist-box element on the page');
+        const info = await page.locator('#wishlist-box').first().evaluate((el) => ({
+            text: (el.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 220),
+            items: el.querySelectorAll('.wishlist-list li').length,
+            tag: !!el.querySelector('.wishlist-tag'),
+            border: el.style.border || '',
+        }), undefined, { timeout: 1500 }).catch(() => null);
         console.log(`   [wishlist diagnostics, ${when}] url=${page.url()}`);
-        console.log(`   [wishlist diagnostics, ${when}] box: ${html}`);
+        console.log(`   [wishlist diagnostics, ${when}] box: ${info ? `text="${info.text || '(nothing)'}" | item lines=${info.items} | "My Wishlist" title=${info.tag} | border="${info.border}"` : 'no #wishlist-box element on the page'}`);
         console.log(`   [wishlist diagnostics, ${when}] recent requests: ${slotApiDiagnostics.slice(-8).join(' | ') || 'none seen'}`);
+    }
+
+    /** True when the wishlist box shows an item: the Clear button, the item lines or the "My Wishlist" title. */
+    async function wishlistShowsItem(page) {
+        return page.locator('#wishlist-box').first().evaluate((el) => {
+            const vis = (e) => !!(e && (e.offsetWidth || e.offsetHeight || e.getClientRects().length));
+            const clear = [...el.querySelectorAll('button')].some((b) => /clear wishlist/i.test(b.innerText) && vis(b));
+            return clear || el.querySelectorAll('.wishlist-list li').length > 0 || vis(el.querySelector('.wishlist-tag'));
+        }, undefined, { timeout: 1500 }).catch(() => false);
     }
 
     async function clearWishlistIfPresent(page, beforeClear) {
@@ -1030,14 +1065,36 @@ function createBot(botId) {
                 try { await clearBtn.waitFor({ state: 'visible', timeout: ms }); return true; } catch (e) { return false; }
             };
 
-            let found = await appears(WISHLIST_WAIT_MS);
+            // After a restart that follows "Add to Wishlist", the item may take a few seconds to load: be patient.
+            const patient = wishlistTouched;
+            if (patient) {
+                console.log('ℹ️ An item was added to the wishlist earlier, so the wishlist is checked patiently (waiting for the page to finish loading).');
+                await page.waitForLoadState('networkidle', { timeout: 8000 }).catch(() => {});
+            }
+            const lookMs = patient ? 9000 : WISHLIST_WAIT_MS;
+            const lookFor = async (ms) => {
+                const end = Date.now() + ms;
+                while (Date.now() < end) {
+                    if (STOPPED) throw new Error('Stopped');
+                    if (await wishlistShowsItem(page)) return true;
+                    await page.waitForTimeout(400);
+                }
+                return wishlistShowsItem(page);
+            };
 
-            if (!found && WISHLIST_DOUBLE_CHECK) {
+            let found = await lookFor(lookMs);
+
+            if (!found && (WISHLIST_DOUBLE_CHECK || patient)) {
                 await describeWishlist(page, 'first look');
                 console.log('Wishlist looks empty. Reloading the page once to double-check...');
                 await page.reload();
                 await page.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => {});
-                found = await appears(WISHLIST_WAIT_MS);
+                found = await lookFor(lookMs);
+            }
+            wishlistTouched = false;
+            if (found && !(await clearBtn.isVisible().catch(() => false))) {
+                console.log('ℹ️ The wishlist shows an item; waiting for its "Clear Wishlist" button...');
+                await appears(5000);
             }
 
             if (!found) {
@@ -1474,7 +1531,8 @@ function createBot(botId) {
             console.log(`   [edit diagnostics row ${row}] invalid fields: ${info.invalid.length ? info.invalid.join(', ') : 'none'} | Update button: ${info.update} | Photo ID Number box: ${info.idBox}`);
             fs.mkdirSync('debug', { recursive: true });
             const file = `debug/bot${botId}-editfail-row${row}-${Date.now()}.png`;
-            await page.screenshot({ path: file, fullPage: true, timeout: 5000 });
+            await page.screenshot({ path: file, fullPage: false, timeout: 5000 });
+            pruneDebugFolder(40);
             console.log(`   [edit diagnostics row ${row}] screenshot saved: ${file}`);
             return info.texts.join(' || ');
         } catch (e) {
@@ -1482,6 +1540,10 @@ function createBot(botId) {
             return '';
         }
     }
+
+    // The Pilgrim List page contains TWO copies of the table: a mobile one (<mat-row>, hidden on a PC) and a
+    // desktop one (<tr class="mat-row">). Only rows that are really visible may be used.
+    const PILGRIM_ROW_SEL = 'tr.mat-row:visible, mat-row:visible, tr.mat-mdc-row:visible';
 
     /** Opens the account menu and clicks "Pilgrim List" (the page only opens this way, not by address). */
     async function openPilgrimList(page, mark) {
@@ -1510,7 +1572,7 @@ function createBot(botId) {
             await waitForRoute(page, /pilgrimList/, ACTION_TIMEOUT_MS);
         }
         mark('reading the Pilgrim List');
-        await page.waitForSelector('tr.mat-row, mat-row, tr.mat-mdc-row', { timeout: ACTION_TIMEOUT_MS });
+        await page.locator(PILGRIM_ROW_SEL).first().waitFor({ state: 'visible', timeout: ACTION_TIMEOUT_MS });
         await page.waitForLoadState('networkidle', { timeout: 4000 }).catch(() => {});
         console.log('Opened the Pilgrim List page.');
     }
@@ -1523,7 +1585,7 @@ function createBot(botId) {
      * Returns a locator or null.
      */
     async function findPilgrimListRow(page, originalRow) {
-        const rows = page.locator('tr.mat-row, mat-row, tr.mat-mdc-row');
+        const rows = page.locator(PILGRIM_ROW_SEL);
         const count = await rows.count();
         const texts = [];
         for (let i = 0; i < count; i++) texts.push(normalizeText(await rows.nth(i).innerText().catch(() => '')));
@@ -1537,7 +1599,8 @@ function createBot(botId) {
             return null;
         }
 
-        const IGNORE = new Set(['edit', 'delete', 'view', 'action', 'actions', 'aadhaar', 'aadhar', 'adhar', 'voter', 'passport', 'id', 'photo', 'type', 'number', 'select']);
+        const IGNORE = new Set(['edit', 'delete', 'view', 'action', 'actions', 'aadhaar', 'aadhar', 'adhar', 'voter', 'passport', 'id', 'photo', 'type', 'number', 'select',
+            'full', 'name', 'age', 'gender', 'star', 'phone', 'proof', 'card', 'no', 'sno', 'mobile', 'label']);
         const wordsOf = (t) => [...new Set(String(t).split(/[^a-z0-9]+/).filter((w) =>
             w.length >= 2 && !IGNORE.has(w) && !(/\d/.test(w) && w.length >= 6) && !/^x+\d*$/.test(w)))];
         const identWords = wordsOf(identity);
@@ -2277,6 +2340,11 @@ function createBot(botId) {
         LOG = logFn;
         progressFn = progFn || (() => {});
         console.log(`Build: low-memory v4 (bot.js). Up to ${MAX_SESSIONS} browser sessions at once, lite mode ${LITE_MODE ? 'on' : 'off'}.`);
+        {
+            const m = memoryInfo();
+            const need = 250 + MAX_SESSIONS * 90;
+            if (m.limitMB < need) console.log(`⚠️ Memory: this server has ${m.limitMB} MB, but ${MAX_SESSIONS} open browser sessions need about ${need} MB. If all bots are in the browser at once, the oldest session is closed and reopened when memory is free. For 8 bots use at least 1.5 GB, or set MAX_BROWSER_SESSIONS lower.`);
+        }
         STOPPED = false;
         USERNAME = cfg.username; PASSWORD = cfg.password;
         TARGET_DATES = cfg.dates;

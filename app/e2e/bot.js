@@ -344,6 +344,7 @@ function createBot(botId) {
     // judged empty. If WISHLIST_DOUBLE_CHECK is true, the page is reloaded ONCE and checked again
     // before trusting "empty" (costs a few seconds per round; set to false to skip it).
     const WISHLIST_WAIT_MS = 3000;
+    const WISHLIST_RELOADS = 2;          // the page is reloaded and checked again this many times before the wishlist is called empty
     const WISHLIST_DOUBLE_CHECK = false; // fresh browser every attempt, so no extra reload is needed
 
     // How many times to click "Add to Wishlist" if the Proceed popup does not appear.
@@ -958,18 +959,37 @@ function createBot(botId) {
 
         try {
             const wishlistProceed = box.locator('button:has-text("Proceed")').first();
-            await wishlistProceed.waitFor({ state: 'visible', timeout: ACTION_TIMEOUT_MS });
-            // The slot message can arrive a moment late: look once more right before clicking.
-            const lateMsg = await box.locator('#slotMsg').first().innerText({ timeout: 1000 })
-                .then((t) => t.replace(/\s+/g, ' ').trim()).catch(() => '');
-            if (lateMsg) {
-                console.log(`❌ WISHLIST ERROR (appeared before Proceed): "${lateMsg}". Not clicking Proceed; clearing the wishlist.`);
-                setStep(`Wishlist says: "${lateMsg}"`);
-                noteSiteMessage('wishlist', lateMsg, rows, 'Wishlist item cannot be used');
-                setStatus(rows, 'pending', { slot: '', date: '' });
-                return null; // caller clears it
+            const TRIES = 3;
+            for (let n = 1; n <= TRIES; n++) {
+                if (STOPPED) throw new Error('Stopped');
+                if (n > 1) {
+                    console.log(`🔄 Reloading the page and looking for the wishlist Proceed button again (${n}/${TRIES})...`);
+                    await reloadAndReport(page).catch((e) => console.log(`⚠️ Reload problem: ${e.message.split('\n')[0]}`));
+                    await page.waitForSelector('#wishlist-box', { state: 'attached', timeout: 15000 }).catch(() => {});
+                    await page.waitForLoadState('networkidle', { timeout: 6000 }).catch(() => {});
+                }
+                try {
+                    await wishlistProceed.waitFor({ state: 'visible', timeout: n === 1 ? ACTION_TIMEOUT_MS : 15000 });
+                    // The slot message can arrive a moment late: look once more right before clicking.
+                    await page.waitForTimeout(800);
+                    const lateMsg = await box.locator('#slotMsg').first().innerText({ timeout: 1000 })
+                        .then((t) => t.replace(/\s+/g, ' ').trim()).catch(() => '');
+                    if (lateMsg) {
+                        console.log(`❌ WISHLIST ERROR (appeared before Proceed): "${lateMsg}". Not clicking Proceed; clearing the wishlist.`);
+                        setStep(`Wishlist says: "${lateMsg}"`);
+                        noteSiteMessage('wishlist', lateMsg, rows, 'Wishlist item cannot be used');
+                        setStatus(rows, 'pending', { slot: '', date: '' });
+                        return null; // caller clears it
+                    }
+                    await clickFirstProceed(page, wishlistProceed);
+                    break;
+                } catch (e) {
+                    if (e && (e.restartFromDate || e.skipUser)) throw e; // a known site message
+                    if (n === TRIES) throw e;
+                    console.log(`⚠️ Wishlist Proceed not usable (${e.message.split('\n')[0]}).`);
+                }
             }
-            await checkoutFromProceed(page, wishlistProceed);
+            await checkoutFromProceed(page, null, true);
         } catch (err) {
             resumeFailedBefore = true; // next round: clear the wishlist and book normally
             err.fromResume = true;
@@ -1085,12 +1105,15 @@ function createBot(botId) {
 
             let found = await lookFor(lookMs);
 
-            if (!found && (WISHLIST_DOUBLE_CHECK || patient)) {
-                await describeWishlist(page, 'first look');
-                console.log('Wishlist looks empty. Reloading the page once to double-check...');
-                await page.reload();
-                await page.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => {});
-                found = await lookFor(lookMs);
+            // The page is Angular: the wishlist box sometimes does not load on the first visit (or a call is refused).
+            // A reload fixes that, so look again after a reload before calling the wishlist empty.
+            for (let r = 1; r <= WISHLIST_RELOADS && !found; r++) {
+                await describeWishlist(page, `look ${r}`);
+                console.log(`Wishlist looks empty. Reloading the page and checking again (${r}/${WISHLIST_RELOADS})...`);
+                await reloadAndReport(page).catch((e) => console.log(`⚠️ Reload problem: ${e.message.split('\n')[0]}`));
+                await page.waitForSelector('#wishlist-box', { state: 'attached', timeout: 15000 }).catch(() => {});
+                await page.waitForLoadState('networkidle', { timeout: 6000 }).catch(() => {});
+                found = await lookFor(Math.max(lookMs, 4000));
             }
             wishlistTouched = false;
             if (found && !(await clearBtn.isVisible().catch(() => false))) {

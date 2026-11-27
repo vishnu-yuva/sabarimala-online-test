@@ -2104,14 +2104,24 @@ function createBot(botId) {
      * Returns { type: 'popup' | 'pending-slot' | 'blocked' | 'none', text }.
      */
     async function waitForPopupOrMessage(page, proceedButton) {
-        const deadline = Date.now() + 8000;
+        const deadline = Date.now() + 25000; // the wishlist box on the right can take a while to refresh
+        const wishlistProceed = page.locator('#wishlist-box button:has-text("Proceed")').first();
         while (Date.now() < deadline) {
             if (STOPPED) throw new Error('Stopped');
             const texts = await page.locator('.error-msg:visible').allInnerTexts().catch(() => []);
             const text = texts.join(' ').replace(/\s+/g, ' ').trim();
             if (text && MSG_PENDING_SLOT.test(text)) return { type: 'pending-slot', text };
             if (text && MSG_BLOCKED.test(text)) return { type: 'blocked', text };
-            if (await proceedButton.isVisible().catch(() => false)) return { type: 'popup', text: '' };
+
+            // A Proceed popup that is NOT the wishlist box's own button.
+            if (await proceedButton.isVisible().catch(() => false)) {
+                const inWishlistBox = await proceedButton.evaluate((el) => !!el.closest('#wishlist-box')).catch(() => false);
+                if (!inWishlistBox) return { type: 'popup', text: '' };
+            }
+            // No error, and the item now shows in the wishlist box (right corner) with its Proceed button.
+            if ((await wishlistProceed.isVisible().catch(() => false)) && (await wishlistShowsItem(page))) {
+                return { type: 'wishlist', text: '' };
+            }
 
             await page.waitForTimeout(250);
         }
@@ -2136,6 +2146,7 @@ function createBot(botId) {
 
         // ---- Phase 1: Add to Wishlist -> wait for the Proceed popup (retry the click if needed) ----
         let popupShown = false;
+        let wishlistButton = null; // set when the item shows in the wishlist box instead of a popup
         for (let attempt = 1; attempt <= ADD_TO_WISHLIST_ATTEMPTS && !popupShown; attempt++) {
             if (STOPPED) throw new Error('Stopped');
             try {
@@ -2151,6 +2162,29 @@ function createBot(botId) {
             const outcome = await waitForPopupOrMessage(page, firstProceedButton);
 
             if (outcome.type === 'popup') {
+                popupShown = true;
+                break;
+            }
+
+            if (outcome.type === 'wishlist') {
+                // The item is in the wishlist box and the site showed no error: continue with ITS Proceed button.
+                const box = page.locator('#wishlist-box').first();
+                await page.waitForTimeout(SLOT_MSG_SETTLE_MS); // the red slot message is filled in a moment later
+                const slotMsg = await box.locator('#slotMsg').first().innerText({ timeout: 1500 })
+                    .then((t) => t.replace(/\s+/g, ' ').trim()).catch(() => '');
+                if (slotMsg) {
+                    console.log(`❌ WISHLIST ERROR: "${slotMsg}" (shown in the wishlist box after Add to Wishlist). Not clicking Proceed; clearing the wishlist.`);
+                    setStep(`Wishlist says: "${slotMsg}"`);
+                    noteSiteMessage('wishlist', slotMsg, [], 'Wishlist item cannot be used');
+                    await clearWishlistNow(page, box.locator('button:has-text("Clear Wishlist")').first())
+                        .catch((e) => console.log(`⚠️ Could not clear the wishlist: ${e.message.split('\n')[0]}`));
+                    const e = new Error(`Wishlist says "${slotMsg}". Retrying from date selection.`);
+                    e.restartFromDate = true;
+                    e.siteMessage = slotMsg;
+                    throw e;
+                }
+                console.log('✅ Add to Wishlist worked: the item is in the wishlist box and the site showed no error. Clicking Proceed in the wishlist box.');
+                wishlistButton = box.locator('button:has-text("Proceed")').first();
                 popupShown = true;
                 break;
             }
@@ -2194,7 +2228,7 @@ function createBot(botId) {
             throw new Error('Could not click Add to Wishlist. Restarting from the login page.');
         }
 
-        await checkoutFromProceed(page, null);
+        await checkoutFromProceed(page, wishlistButton);
     }
 
     /** A known site message (see MSG_PENDING_SLOT / MSG_BLOCKED) turned into the error the retry loop understands. */

@@ -46,6 +46,18 @@ const LEAN_BROWSER_ARGS = [
 ];
 const ANALYTICS_RE = /(google-analytics|googletagmanager|doubleclick|facebook\.net|hotjar|clarity\.ms)/i;
 
+// The site can reject overlapping account/cart bootstrap calls with HTTP 403.
+// Serialize only the login + initial wishlist bootstrap across bot instances;
+// after that, each bot continues its own booking flow independently.
+let startupGateTail = Promise.resolve();
+async function acquireStartupGate() {
+    const previous = startupGateTail;
+    let release;
+    startupGateTail = new Promise((resolve) => { release = resolve; });
+    await previous.catch(() => {});
+    return release;
+}
+
 // ---- memory reading (works inside Docker/Railway: reads the container limit, not the host's RAM) ----
 function readNumber(file) {
     try {
@@ -380,6 +392,15 @@ function createBot(botId) {
             const request = response.request();
             if (request.resourceType() !== 'xhr' && request.resourceType() !== 'fetch') return;
             apiNote(request.method(), response.url(), response.status());
+
+            // A 403 on getCartDetails is the specific startup failure. Capture a short,
+            // sanitized response body so the log distinguishes auth errors from WAF blocks.
+            if (/getCartDetails/i.test(response.url()) && response.status() === 403) {
+                response.text().then((body) => {
+                    const summary = String(body || '').replace(/\s+/g, ' ').trim().slice(0, 400);
+                    console.log(`[cart API 403 body] ${summary || '(empty response body)'}`);
+                }).catch(() => console.log('[cart API 403 body] response body unavailable'));
+            }
         };
         const onFailed = (request) => {
             if (request.resourceType() !== 'xhr' && request.resourceType() !== 'fetch') return;
@@ -818,44 +839,51 @@ function createBot(botId) {
      * then clear the wishlist if it has an item. Runs at the start of EVERY round.
      */
     async function loginAndOpenBookingPage(page, remaining) {
-        await page.goto('https://sabarimalaonline.org/#/darshan');
-
-        let needLogin = false;
+        // Serialize the initial login + wishlist/cart API bootstrap across bot instances.
+        // Separate browser contexts still keep each account's cookies and storage isolated.
+        const releaseStartupGate = await acquireStartupGate();
         try {
-            await page.waitForSelector('#email', { state: 'visible', timeout: 6000 });
-            needLogin = true;
-        } catch (e) {
-            needLogin = false;
+            await page.goto('https://sabarimalaonline.org/#/darshan');
+
+            let needLogin = false;
+            try {
+                await page.waitForSelector('#email', { state: 'visible', timeout: 6000 });
+                needLogin = true;
+            } catch (e) {
+                needLogin = false;
+            }
+
+            if (needLogin) {
+                await page.fill('#email', USERNAME);
+                await page.fill('#password', PASSWORD);
+                await Promise.all([
+                    page.waitForURL('**/home', { timeout: ACTION_TIMEOUT_MS }),
+                    page.click('#regi_continue')
+                ]);
+                console.log('Login attempt successful.');
+            } else {
+                console.log('Already logged in.');
+            }
+
+            if (!page.url().includes('/darshan')) {
+                await page.waitForSelector('#container', { state: 'visible', timeout: ACTION_TIMEOUT_MS });
+                await Promise.all([
+                    page.waitForURL('**/darshan', { timeout: ACTION_TIMEOUT_MS }),
+                    page.click('#container')
+                ]);
+            }
+            console.log('Navigated to Virtual-Q booking page.');
+
+            // Wishlist check: if an item is there and its slot is still available, finish that booking
+            // (click Proceed). Otherwise clear it and carry on with the normal flow.
+            const resumedRows = await clearWishlistIfPresent(page, () => resumeFromWishlistIfSlotAvailable(page, remaining));
+            if (resumedRows) return resumedRows;
+
+            await page.waitForSelector(ROUTE_SELECTOR, { state: 'visible', timeout: ACTION_TIMEOUT_MS });
+            console.log('Booking page elements are stable. Starting checks.');
+        } finally {
+            releaseStartupGate();
         }
-
-        if (needLogin) {
-            await page.fill('#email', USERNAME);
-            await page.fill('#password', PASSWORD);
-            await Promise.all([
-                page.waitForURL('**/home', { timeout: ACTION_TIMEOUT_MS }),
-                page.click('#regi_continue')
-            ]);
-            console.log('Login attempt successful.');
-        } else {
-            console.log('Already logged in.');
-        }
-
-        if (!page.url().includes('/darshan')) {
-            await page.waitForSelector('#container', { state: 'visible', timeout: ACTION_TIMEOUT_MS });
-            await Promise.all([
-                page.waitForURL('**/darshan', { timeout: ACTION_TIMEOUT_MS }),
-                page.click('#container')
-            ]);
-        }
-        console.log('Navigated to Virtual-Q booking page.');
-
-        // Wishlist check: if an item is there and its slot is still available, finish that booking
-        // (click Proceed). Otherwise clear it and carry on with the normal flow.
-        const resumedRows = await clearWishlistIfPresent(page, () => resumeFromWishlistIfSlotAvailable(page, remaining));
-        if (resumedRows) return resumedRows;
-
-        await page.waitForSelector(ROUTE_SELECTOR, { state: 'visible', timeout: ACTION_TIMEOUT_MS });
-        console.log('Booking page elements are stable. Starting checks.');
     }
 
     // --- Resume from an existing wishlist item ---

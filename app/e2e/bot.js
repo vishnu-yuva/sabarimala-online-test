@@ -246,6 +246,7 @@ function createBot(botId) {
         logSummary();
     };
     let slotApiDiagnostics = [];
+    let cartCalls = [];          // this session's cart / wishlist API calls: { path, status, body } (what the site really answered)
     let wishlistAddOk = 0;       // number of accepted "Add to Wishlist" calls in this bot's life
     let wishlistTouched = false; // "Add to Wishlist" succeeded earlier: after a restart the wishlist is checked MORE patiently
 
@@ -344,7 +345,7 @@ function createBot(botId) {
     // judged empty. If WISHLIST_DOUBLE_CHECK is true, the page is reloaded ONCE and checked again
     // before trusting "empty" (costs a few seconds per round; set to false to skip it).
     const WISHLIST_WAIT_MS = 3000;
-    const WISHLIST_RELOADS = 2;          // the page is reloaded and checked again this many times before the wishlist is called empty
+    const WISHLIST_RELOADS = 3;          // the page is reloaded and checked again this many times before the wishlist is called empty
     const WISHLIST_DOUBLE_CHECK = false; // fresh browser every attempt, so no extra reload is needed
 
     // How many times to click "Add to Wishlist" if the Proceed popup does not appear.
@@ -393,7 +394,7 @@ function createBot(botId) {
         try {
             const u = new URL(url);
             // Keep the path for failures and for wishlist calls, so the log shows exactly what failed.
-            if (status === 'failed' || status >= 400 || /wish/i.test(u.pathname)) where = u.hostname + u.pathname;
+            if (status === 'failed' || status >= 400 || /wish|cart/i.test(u.pathname)) where = u.hostname + u.pathname;
         } catch (e) { /* keep host only */ }
         if (/addToWishlist/i.test(url) && String(status).startsWith('2')) { wishlistTouched = true; wishlistAddOk++; } // an item may now sit in the wishlist
         slotApiDiagnostics.push(`${method} ${where} ${status}`);
@@ -405,10 +406,24 @@ function createBot(botId) {
             const request = response.request();
             if (request.resourceType() !== 'xhr' && request.resourceType() !== 'fetch') return;
             apiNote(request.method(), response.url(), response.status());
+            if (/tofcart|wishlist|cart/i.test(response.url())) {
+                let path = response.url();
+                try { path = new URL(response.url()).pathname; } catch (e) { /* keep */ }
+                const entry = { path, status: response.status(), body: '' };
+                cartCalls.push(entry);
+                if (cartCalls.length > 8) cartCalls.shift();
+                response.text().then((t) => { entry.body = t.replace(/\s+/g, ' ').slice(0, 300); }).catch(() => {});
+            }
         };
         const onFailed = (request) => {
             if (request.resourceType() !== 'xhr' && request.resourceType() !== 'fetch') return;
             apiNote(request.method(), request.url(), 'failed');
+            if (/tofcart|wishlist|cart/i.test(request.url())) {
+                let path = request.url();
+                try { path = new URL(request.url()).pathname; } catch (e) { /* keep */ }
+                cartCalls.push({ path, status: 'failed', body: '' });
+                if (cartCalls.length > 8) cartCalls.shift();
+            }
         };
         page.on('response', onResponse);
         page.on('requestfailed', onFailed);
@@ -427,6 +442,7 @@ function createBot(botId) {
      * fresh login) inside the shared Chromium.
      */
     async function openSession() {
+        cartCalls = []; // a new browser session: only its own cart/wishlist answers count
         // Browser choice:
         //  * "Use my installed Google Chrome" ticked -> your real Chrome (same as the original test.js).
         //  * otherwise Playwright's own Chromium.
@@ -1027,9 +1043,15 @@ function createBot(botId) {
         const clearBtn = page.locator('#wishlist-box button:has-text("Clear Wishlist")').first();
         let found = false;
         if (waitMs > 0) {
-            found = await clearBtn.waitFor({ state: 'visible', timeout: waitMs }).then(() => true).catch(() => false);
+            // Several signals (Clear button, item lines, "My Wishlist" title), not only the Clear button.
+            const end = Date.now() + waitMs;
+            while (Date.now() < end && !found) {
+                if (STOPPED) throw new Error('Stopped');
+                found = await wishlistShowsItem(page);
+                if (!found) await page.waitForTimeout(300);
+            }
         } else {
-            found = await clearBtn.isVisible().catch(() => false);
+            found = await wishlistShowsItem(page);
         }
         if (!found) return null;
 
@@ -1054,6 +1076,7 @@ function createBot(botId) {
         }), undefined, { timeout: 1500 }).catch(() => null);
         console.log(`   [wishlist diagnostics, ${when}] url=${page.url()}`);
         console.log(`   [wishlist diagnostics, ${when}] box: ${info ? `text="${info.text || '(nothing)'}" | item lines=${info.items} | "My Wishlist" title=${info.tag} | border="${info.border}"` : 'no #wishlist-box element on the page'}`);
+        console.log(`   [wishlist diagnostics, ${when}] site cart/wishlist answers: ${cartCalls.length ? cartCalls.slice(-4).map((c) => `${c.path} -> ${c.status} ${c.body ? `"${c.body.slice(0, 160)}"` : ''}`).join(' || ') : 'NONE (the page never asked the site for the wishlist)'}`);
         console.log(`   [wishlist diagnostics, ${when}] recent requests: ${slotApiDiagnostics.slice(-8).join(' | ') || 'none seen'}`);
     }
 
@@ -1124,9 +1147,16 @@ function createBot(botId) {
             if (!found) {
                 await describeWishlist(page, 'final');
                 // If the site refused / failed the wishlist request, "empty" is NOT trustworthy.
-                const refused = slotApiDiagnostics.slice(-15).filter((l) => /wish/i.test(l) && (/ failed$/.test(l) || / [45]\d\d$/.test(l)));
+const refused = slotApiDiagnostics.slice(-15).filter((l) => /wish/i.test(l) && (/ failed$/.test(l) || / [45]\d\d$/.test(l)));
                 if (refused.length > 0) {
                     throw new Error(`The site refused the wishlist request (${refused[refused.length - 1]}), so the wishlist could not be checked.`);
+                }
+                const lastCart = cartCalls[cartCalls.length - 1];
+                if (lastCart && (lastCart.status === 'failed' || lastCart.status >= 400)) {
+                    throw new Error(`The site refused the cart/wishlist request (${lastCart.path} -> ${lastCart.status}) even after reloading, so "empty" cannot be trusted. Restarting from the login page.`);
+                }
+                if (!lastCart) {
+                    console.log('⚠️ The page never asked the site for the wishlist in this session, so "empty" is not certain.');
                 }
                 console.log('Wishlist is empty. Continuing.');
                 return;

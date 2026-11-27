@@ -247,6 +247,10 @@ function createBot(botId) {
     };
     let slotApiDiagnostics = [];
     let cartCalls = [];          // this session's cart / wishlist API calls: { path, status, body } (what the site really answered)
+    let wishlistExpected = false; // an Add to Wishlist was accepted and the item has not been booked/cleared yet
+    let wishlistExpectTries = 0;
+    const FRESH_START_TRIES = 3;       // how many fresh starts (after a pause) are tried when the expected item is not shown
+    const FRESH_START_WAIT_MS = 20000; // the pause before such a fresh start
     let wishlistAddOk = 0;       // number of accepted "Add to Wishlist" calls in this bot's life
     let wishlistTouched = false; // "Add to Wishlist" succeeded earlier: after a restart the wishlist is checked MORE patiently
 
@@ -396,7 +400,7 @@ function createBot(botId) {
             // Keep the path for failures and for wishlist calls, so the log shows exactly what failed.
             if (status === 'failed' || status >= 400 || /wish|cart/i.test(u.pathname)) where = u.hostname + u.pathname;
         } catch (e) { /* keep host only */ }
-        if (/addToWishlist/i.test(url) && String(status).startsWith('2')) { wishlistTouched = true; wishlistAddOk++; } // an item may now sit in the wishlist
+        if (/addToWishlist/i.test(url) && String(status).startsWith('2')) { wishlistTouched = true; wishlistAddOk++; wishlistExpected = true; wishlistExpectTries = 0; } // an item may now sit in the wishlist
         slotApiDiagnostics.push(`${method} ${where} ${status}`);
         if (slotApiDiagnostics.length > 30) slotApiDiagnostics.shift();
     };
@@ -443,6 +447,7 @@ function createBot(botId) {
      */
     async function openSession() {
         cartCalls = []; // a new browser session: only its own cart/wishlist answers count
+        diagListeners = null; // the old page is gone: the new page needs its OWN request listeners
         // Browser choice:
         //  * "Use my installed Google Chrome" ticked -> your real Chrome (same as the original test.js).
         //  * otherwise Playwright's own Chromium.
@@ -508,6 +513,7 @@ function createBot(botId) {
         const MAX_EDITS_PER_PILGRIM = 3;
         const editCounts = new Map();
         let forceCooldown = false;
+        let nextWaitMs = 0; // set by an error that wants a longer pause before the next fresh start
         let pendingStreak = 0;              // the "pending booking / quota" message in a row
         const PENDING_STREAK_MAX = 3;       // after this many in a row: restart from login instead of retrying here // true when only skipped pilgrims are left (wait before trying them again)
         const syncSkipped = () => {
@@ -674,6 +680,7 @@ function createBot(botId) {
                         }
 
                         failures++;
+                        nextWaitMs = (err && err.coolDownMs) || 0;
                         // Pilgrims that were "in progress" in this round go back to waiting.
                         setStatus(remaining, 'pending', { slot: '', date: '' });
                         if (err && err.skipUser) setStep(`Round ${round}: previous booking not availed. Restarting from login`);
@@ -688,7 +695,7 @@ function createBot(botId) {
                         // already on #/darshan does not reload it, so the old, half-filled form
                         // (Select Route invalid) was reused.
                         if (failures <= MAX_RETRIES) {
-                            console.log(`🔁 Retry ${failures}/${MAX_RETRIES} in ${RETRY_DELAY_MS / 1000}s: closing the browser, clearing the session, restarting from LOGIN...`);
+                            console.log(`🔁 Retry ${failures}/${MAX_RETRIES} in ${Math.max(RETRY_DELAY_MS, nextWaitMs) / 1000}s: closing the browser, clearing the session, restarting from LOGIN...`);
                         }
                         break;
                     }
@@ -720,8 +727,9 @@ function createBot(botId) {
                 failures = 0;
                 forceCooldown = false;
             } else {
-                await sleep(RETRY_DELAY_MS);
+                await sleep(Math.max(RETRY_DELAY_MS, nextWaitMs));
             }
+            nextWaitMs = 0;
         }
 
         if (STOPPED) {
@@ -1030,6 +1038,7 @@ function createBot(botId) {
         // Wait until the Clear Wishlist button disappears (wishlist actually cleared)
         await clearBtn.waitFor({ state: 'hidden', timeout: ACTION_TIMEOUT_MS });
         console.log('✅ Wishlist cleared.');
+        wishlistExpected = false;
     }
 
     /**
@@ -1139,6 +1148,7 @@ function createBot(botId) {
                 found = await lookFor(Math.max(lookMs, 4000));
             }
             wishlistTouched = false;
+            if (found) wishlistExpected = false;
             if (found && !(await clearBtn.isVisible().catch(() => false))) {
                 console.log('ℹ️ The wishlist shows an item; waiting for its "Clear Wishlist" button...');
                 await appears(5000);
@@ -1157,6 +1167,16 @@ const refused = slotApiDiagnostics.slice(-15).filter((l) => /wish/i.test(l) && (
                 }
                 if (!lastCart) {
                     console.log('⚠️ The page never asked the site for the wishlist in this session, so "empty" is not certain.');
+                }
+                if (wishlistExpected && wishlistExpectTries < FRESH_START_TRIES) {
+                    wishlistExpectTries++;
+                    const e = new Error(`An item was added to the wishlist earlier (the site accepted it), but this browser session does not show it. Starting again like a first start after a ${FRESH_START_WAIT_MS / 1000}s pause (${wishlistExpectTries}/${FRESH_START_TRIES}).`);
+                    e.coolDownMs = FRESH_START_WAIT_MS;
+                    throw e;
+                }
+                if (wishlistExpected) {
+                    console.log(`⚠️ The expected wishlist item was still not shown after ${FRESH_START_TRIES} fresh starts. Treating the wishlist as empty.`);
+                    wishlistExpected = false;
                 }
                 console.log('Wishlist is empty. Continuing.');
                 return;
@@ -2341,7 +2361,9 @@ const refused = slotApiDiagnostics.slice(-15).filter((l) => /wish/i.test(l) && (
             }
         }
         await dumpWishlistDiagnostics(page, 'wishlist Proceed not usable');
-        throw new Error(`The wishlist Proceed could not be used after ${WISHLIST_REFRESH_TRIES} tries with page refresh (${lastWhy}). Restarting from the login page; the wishlist is checked there.`);
+        const giveUp = new Error(`The wishlist Proceed could not be used after ${WISHLIST_REFRESH_TRIES} tries with page refresh (${lastWhy}). Restarting like a first start after a ${FRESH_START_WAIT_MS / 1000}s pause; the wishlist is checked there.`);
+        giveUp.coolDownMs = FRESH_START_WAIT_MS;
+        throw giveUp;
     }
 
     /** A known site message (see MSG_PENDING_SLOT / MSG_BLOCKED) turned into the error the retry loop understands. */
@@ -2471,6 +2493,7 @@ const refused = slotApiDiagnostics.slice(-15).filter((l) => /wish/i.test(l) && (
             throw new Error('Booking not confirmed: the Booking Confirmation popup ("transaction is successful") did not appear. These pilgrims stay in the remaining list and will be booked again.');
         }
 
+        wishlistExpected = false;
         console.log('--- ✅ BOOKING CONFIRMED FOR THIS ROUND ---');
     }
 

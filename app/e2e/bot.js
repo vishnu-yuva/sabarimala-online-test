@@ -349,7 +349,7 @@ function createBot(botId) {
     // judged empty. If WISHLIST_DOUBLE_CHECK is true, the page is reloaded ONCE and checked again
     // before trusting "empty" (costs a few seconds per round; set to false to skip it).
     const WISHLIST_WAIT_MS = 3000;
-    const WISHLIST_RELOADS = 3;          // the page is reloaded and checked again this many times before the wishlist is called empty
+    const WISHLIST_RELOADS = 2;          // the page is reloaded and checked again this many times before the wishlist is called empty
     const WISHLIST_DOUBLE_CHECK = false; // fresh browser every attempt, so no extra reload is needed
 
     // How many times to click "Add to Wishlist" if the Proceed popup does not appear.
@@ -416,7 +416,10 @@ function createBot(botId) {
                 const entry = { path, status: response.status(), body: '' };
                 cartCalls.push(entry);
                 if (cartCalls.length > 8) cartCalls.shift();
-                response.text().then((t) => { entry.body = t.replace(/\s+/g, ' ').slice(0, 300); }).catch(() => {});
+                response.text().then((t) => {
+                    try { const j = JSON.parse(t); if (j && typeof j.cartId === 'number') entry.cartId = j.cartId; } catch (e) { /* not JSON (e.g. an HTML 403 page) */ }
+                    entry.body = t.replace(/\s+/g, ' ').slice(0, 300);
+                }).catch(() => {});
             }
         };
         const onFailed = (request) => {
@@ -1024,21 +1027,53 @@ function createBot(botId) {
 
     /** Clicks "Clear Wishlist", confirms with "Yes" and waits until the item is really gone. */
     async function clearWishlistNow(page, clearBtn) {
-        // An open date picker (or any dialog) puts an overlay over the page that swallows clicks.
-        await page.keyboard.press('Escape').catch(() => {});
-        await page.locator('.cdk-overlay-backdrop').first().waitFor({ state: 'detached', timeout: 2000 }).catch(() => {});
-        await clearBtn.click({ timeout: ACTION_TIMEOUT_MS });
-        console.log('Clicked "Clear Wishlist".');
+        let step = 'closing any open dialog';
+        try {
+            // An open date picker (or any dialog) puts an overlay over the page that swallows clicks.
+            await page.keyboard.press('Escape').catch(() => {});
+            await page.locator('.cdk-overlay-backdrop').first().waitFor({ state: 'detached', timeout: 2000 }).catch(() => {});
 
-        // Confirmation popup: "Are you sure you want to clear the Wishlist?" -> Yes
-        const yesBtn = page.locator('button.btn-addto-pop:has-text("Yes")');
-        await yesBtn.waitFor({ state: 'visible', timeout: ACTION_TIMEOUT_MS });
-        await yesBtn.click({ timeout: ACTION_TIMEOUT_MS });
+            // Confirmation popup: "Are you sure you want to clear the Wishlist?" -> Yes
+            const yesBtn = page.locator('button.btn-addto-pop:has-text("Yes")').first();
+            let confirmed = false;
+            for (let attempt = 1; attempt <= 2 && !confirmed; attempt++) {
+                step = 'clicking "Clear Wishlist"';
+                try { await clearBtn.click({ timeout: 4000 }); } catch (e) { await clearBtn.evaluate((el) => el.click()); }
+                console.log(`Clicked "Clear Wishlist"${attempt > 1 ? ` (try ${attempt})` : ''}.`);
+                step = 'waiting for the "Yes" confirmation popup';
+                const shown = await yesBtn.waitFor({ state: 'visible', timeout: 6000 }).then(() => true).catch(() => false);
+                if (!shown) {
+                    const msg = await visibleSiteMessage(page);
+                    console.log(`⚠️ The "Yes" confirmation did not appear.${msg ? ` Page says: ${msg}` : ''}`);
+                    continue;
+                }
+                step = 'clicking "Yes"';
+                try { await yesBtn.click({ timeout: 4000 }); } catch (e) { await yesBtn.evaluate((el) => el.click()); }
+                confirmed = true;
+            }
+            if (!confirmed) throw new Error('the "Yes" confirmation popup never appeared');
 
-        // Wait until the Clear Wishlist button disappears (wishlist actually cleared)
-        await clearBtn.waitFor({ state: 'hidden', timeout: ACTION_TIMEOUT_MS });
-        console.log('✅ Wishlist cleared.');
-        wishlistExpected = false;
+            // The item must really be gone (several signals, not only the button).
+            step = 'waiting for the wishlist to disappear';
+            let gone = false;
+            for (let i = 0; i < 25 && !gone; i++) {
+                if (!(await wishlistShowsItem(page))) gone = true; else await page.waitForTimeout(400);
+            }
+            if (!gone) {
+                console.log('⚠️ The wishlist box still shows the item. Reloading the page to check...');
+                cartCalls = [];
+                await reloadAndReport(page).catch(() => {});
+                await page.waitForSelector('#wishlist-box', { state: 'attached', timeout: 15000 }).catch(() => {});
+                await page.waitForLoadState('networkidle', { timeout: 6000 }).catch(() => {});
+                await page.waitForTimeout(1500);
+                gone = !(await wishlistShowsItem(page));
+            }
+            if (!gone) throw new Error('the wishlist is still there after pressing Yes');
+            console.log('✅ Wishlist cleared.');
+            wishlistExpected = false;
+        } catch (e) {
+            throw new Error(`Clearing the wishlist failed at step "${step}": ${e.message.split('\n')[0]}`);
+        }
     }
 
     /**
@@ -1125,11 +1160,17 @@ function createBot(botId) {
                 await page.waitForLoadState('networkidle', { timeout: 8000 }).catch(() => {});
             }
             const lookMs = patient ? 9000 : WISHLIST_WAIT_MS;
+
+            // The site's own answer to its cart call is the best evidence: cartId 0 means the wishlist is EMPTY.
+            const latestCart = () => cartCalls[cartCalls.length - 1];
+            const serverSaysEmpty = () => { const c = latestCart(); return !!(c && c.status === 200 && c.cartId === 0); };
+            const serverRefused = () => { const c = latestCart(); return !!(c && (c.status === 'failed' || c.status >= 400)); };
             const lookFor = async (ms) => {
-                const end = Date.now() + ms;
-                while (Date.now() < end) {
+                const start = Date.now();
+                while (Date.now() - start < ms) {
                     if (STOPPED) throw new Error('Stopped');
                     if (await wishlistShowsItem(page)) return true;
+                    if (serverSaysEmpty() && Date.now() - start > 1200) return false; // the site said "empty": no need to wait longer
                     await page.waitForTimeout(400);
                 }
                 return wishlistShowsItem(page);
@@ -1137,11 +1178,21 @@ function createBot(botId) {
 
             let found = await lookFor(lookMs);
 
-            // The page is Angular: the wishlist box sometimes does not load on the first visit (or a call is refused).
-            // A reload fixes that, so look again after a reload before calling the wishlist empty.
+            // The page is Angular: the wishlist box sometimes does not load on the first visit. Reload and look again,
+            // but only when the site has NOT already said "empty", and slowly if it is refusing requests.
             for (let r = 1; r <= WISHLIST_RELOADS && !found; r++) {
+                if (serverSaysEmpty()) {
+                    console.log('✅ The site itself says the wishlist is empty (getCartDetails answered cartId 0). No reload needed.');
+                    break;
+                }
                 await describeWishlist(page, `look ${r}`);
-                console.log(`Wishlist looks empty. Reloading the page and checking again (${r}/${WISHLIST_RELOADS})...`);
+                if (serverRefused()) {
+                    const c = latestCart();
+                    console.log(`⚠️ The site refused the wishlist request (${c.path} -> ${c.status}). Waiting ${4 * r}s before the next reload so it is not hit too fast.`);
+                    await page.waitForTimeout(4000 * r);
+                }
+                console.log(`Wishlist not shown. Reloading the page and checking again (${r}/${WISHLIST_RELOADS})...`);
+                cartCalls = []; // only the site's answers to THIS reload count
                 await reloadAndReport(page).catch((e) => console.log(`⚠️ Reload problem: ${e.message.split('\n')[0]}`));
                 await page.waitForSelector('#wishlist-box', { state: 'attached', timeout: 15000 }).catch(() => {});
                 await page.waitForLoadState('networkidle', { timeout: 6000 }).catch(() => {});
@@ -1156,16 +1207,21 @@ function createBot(botId) {
 
             if (!found) {
                 await describeWishlist(page, 'final');
-                // If the site refused / failed the wishlist request, "empty" is NOT trustworthy.
-const refused = slotApiDiagnostics.slice(-15).filter((l) => /wish/i.test(l) && (/ failed$/.test(l) || / [45]\d\d$/.test(l)));
-                if (refused.length > 0) {
-                    throw new Error(`The site refused the wishlist request (${refused[refused.length - 1]}), so the wishlist could not be checked.`);
+
+                if (serverSaysEmpty()) {
+                    wishlistExpected = false; // nothing is there (never added, already booked or already cleared)
+                    console.log('Wishlist is empty (confirmed by the site). Continuing to date selection.');
+                    return;
                 }
-                const lastCart = cartCalls[cartCalls.length - 1];
-                if (lastCart && (lastCart.status === 'failed' || lastCart.status >= 400)) {
-                    throw new Error(`The site refused the cart/wishlist request (${lastCart.path} -> ${lastCart.status}) even after reloading, so "empty" cannot be trusted. Restarting from the login page.`);
+                if (serverRefused()) {
+                    // Do NOT restart forever: that never reaches the date selection. Carry on; if an item is stuck in the
+                    // wishlist, the site says "pending booking" later and the bot handles it then.
+                    const c = latestCart();
+                    console.log(`⚠️ The site refused the wishlist request (${c.path} -> ${c.status}) even after waiting and reloading, so the wishlist could not be read. Continuing to date selection.`);
+                    wishlistExpected = false;
+                    return;
                 }
-                if (!lastCart) {
+                if (!latestCart()) {
                     console.log('⚠️ The page never asked the site for the wishlist in this session, so "empty" is not certain.');
                 }
                 if (wishlistExpected && wishlistExpectTries < FRESH_START_TRIES) {

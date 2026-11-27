@@ -46,18 +46,6 @@ const LEAN_BROWSER_ARGS = [
 ];
 const ANALYTICS_RE = /(google-analytics|googletagmanager|doubleclick|facebook\.net|hotjar|clarity\.ms)/i;
 
-// The site can reject overlapping account/cart bootstrap calls with HTTP 403.
-// Serialize only the login + initial wishlist bootstrap across bot instances;
-// after that, each bot continues its own booking flow independently.
-let startupGateTail = Promise.resolve();
-async function acquireStartupGate() {
-    const previous = startupGateTail;
-    let release;
-    startupGateTail = new Promise((resolve) => { release = resolve; });
-    await previous.catch(() => {});
-    return release;
-}
-
 // ---- memory reading (works inside Docker/Railway: reads the container limit, not the host's RAM) ----
 function readNumber(file) {
     try {
@@ -333,7 +321,7 @@ function createBot(botId) {
     // judged empty. If WISHLIST_DOUBLE_CHECK is true, the page is reloaded ONCE and checked again
     // before trusting "empty" (costs a few seconds per round; set to false to skip it).
     const WISHLIST_WAIT_MS = 3000;
-    const WISHLIST_DOUBLE_CHECK = true; // verify the server-backed wishlist after every fresh login
+    const WISHLIST_DOUBLE_CHECK = false; // fresh browser every attempt, so no extra reload is needed
 
     // How many times to click "Add to Wishlist" if the Proceed popup does not appear.
     const ADD_TO_WISHLIST_ATTEMPTS = 3;
@@ -392,15 +380,6 @@ function createBot(botId) {
             const request = response.request();
             if (request.resourceType() !== 'xhr' && request.resourceType() !== 'fetch') return;
             apiNote(request.method(), response.url(), response.status());
-
-            // A 403 on getCartDetails is the specific startup failure. Capture a short,
-            // sanitized response body so the log distinguishes auth errors from WAF blocks.
-            if (/getCartDetails/i.test(response.url()) && response.status() === 403) {
-                response.text().then((body) => {
-                    const summary = String(body || '').replace(/\s+/g, ' ').trim().slice(0, 400);
-                    console.log(`[cart API 403 body] ${summary || '(empty response body)'}`);
-                }).catch(() => console.log('[cart API 403 body] response body unavailable'));
-            }
         };
         const onFailed = (request) => {
             if (request.resourceType() !== 'xhr' && request.resourceType() !== 'fetch') return;
@@ -596,25 +575,20 @@ function createBot(botId) {
                         // skip THESE pilgrims for now, carry on with the others, retry the skipped ones last.
                         // The skipped pilgrims are blocked AGAIN: change their pilgrim details (Photo ID),
                         // then restart from login and book them.
-                        if (err && err.skipUser) {
-                            // Edit RIGHT AWAY on the first "previous booking" message (no skipping first): only the pilgrims
-                            // the site blocked in this attempt are edited, then booking restarts for them + everyone left.
-                            const blockedNow = (err.rows && err.rows.length) ? err.rows : pending.slice(0, 1);
-                            const toEdit = blockedNow.filter((r) => remaining.includes(r) && (editCounts.get(r) || 0) < MAX_EDITS_PER_PILGRIM);
+                        if (err && err.skipUser && retryingSkipped) {
+                            const toEdit = skippedGroup.filter((r) => remaining.includes(r) && (editCounts.get(r) || 0) < MAX_EDITS_PER_PILGRIM);
                             if (toEdit.length > 0) {
                                 console.log(`\n🛠 The skipped pilgrim(s) are still blocked. Changing the pilgrim details (Photo ID -> new Voter ID) of rows: ${toEdit.map((r) => `${r} (edit ${(editCounts.get(r) || 0) + 1}/${MAX_EDITS_PER_PILGRIM})`).join(', ')}`);
                                 setStep(`Changing pilgrim details (Photo ID) of row(s) ${toEdit.join(', ')}`);
                                 try {
                                     const res = await changePilgrimDetails(page, toEdit);
                                     res.edited.forEach((r) => editCounts.set(r, (editCounts.get(r) || 0) + 1));
-                                    res.failed.forEach((r) => editCounts.set(r, (editCounts.get(r) || 0) + 1)); // a failed edit also uses up one of the tries
                                     if (res.removed.length) {
                                         remaining = remaining.filter((r) => !res.removed.includes(r));
                                         setStatus(res.removed, 'removed', { note: 'No Edit button on the Pilgrim List (already booked). Removed from this booking.', slot: '', date: '' });
                                         console.log(`🗑 Removed from the booking list: rows ${res.removed.join(', ')}`);
                                     }
-                                    console.log(`🛠 Details changed for rows: ${res.edited.length ? res.edited.join(', ') : 'none'}${res.failed.length ? `   |   could not change rows: ${res.failed.map((r) => `${r} [${(res.reasons && res.reasons[r]) || 'unknown'}]`).join('; ')}` : ''}`);
-                                    if (res.failed.length) noteSiteMessage('edit-failed', Object.values(res.reasons || {}).join(' ; ').slice(0, 300), res.failed, 'Edit failed');
+                                    console.log(`🛠 Details changed for rows: ${res.edited.length ? res.edited.join(', ') : 'none'}${res.failed.length ? `   |   could not change rows: ${res.failed.join(', ')}` : ''}`);
                                 } catch (editErr) {
                                     if (STOPPED) break;
                                     console.log(`⚠️ Changing the pilgrim details stopped: ${editErr.message.split('\n')[0]}`);
@@ -625,7 +599,6 @@ function createBot(botId) {
                                 syncSkipped();
                                 setStatus(remaining, 'pending', { slot: '', date: '' });
                                 logSummary();
-                                forceCooldown = false; // no waiting: book straight away with the updated details
                                 setStep('Pilgrim details changed. Restarting from login to book them');
                                 console.log('🔁 Closing the browser and restarting from LOGIN to book these pilgrim(s)...');
                                 break;
@@ -839,51 +812,44 @@ function createBot(botId) {
      * then clear the wishlist if it has an item. Runs at the start of EVERY round.
      */
     async function loginAndOpenBookingPage(page, remaining) {
-        // Serialize the initial login + wishlist/cart API bootstrap across bot instances.
-        // Separate browser contexts still keep each account's cookies and storage isolated.
-        const releaseStartupGate = await acquireStartupGate();
+        await page.goto('https://sabarimalaonline.org/#/darshan');
+
+        let needLogin = false;
         try {
-            await page.goto('https://sabarimalaonline.org/#/darshan');
-
-            let needLogin = false;
-            try {
-                await page.waitForSelector('#email', { state: 'visible', timeout: 6000 });
-                needLogin = true;
-            } catch (e) {
-                needLogin = false;
-            }
-
-            if (needLogin) {
-                await page.fill('#email', USERNAME);
-                await page.fill('#password', PASSWORD);
-                await Promise.all([
-                    page.waitForURL('**/home', { timeout: ACTION_TIMEOUT_MS }),
-                    page.click('#regi_continue')
-                ]);
-                console.log('Login attempt successful.');
-            } else {
-                console.log('Already logged in.');
-            }
-
-            if (!page.url().includes('/darshan')) {
-                await page.waitForSelector('#container', { state: 'visible', timeout: ACTION_TIMEOUT_MS });
-                await Promise.all([
-                    page.waitForURL('**/darshan', { timeout: ACTION_TIMEOUT_MS }),
-                    page.click('#container')
-                ]);
-            }
-            console.log('Navigated to Virtual-Q booking page.');
-
-            // Wishlist check: if an item is there and its slot is still available, finish that booking
-            // (click Proceed). Otherwise clear it and carry on with the normal flow.
-            const resumedRows = await clearWishlistIfPresent(page, () => resumeFromWishlistIfSlotAvailable(page, remaining));
-            if (resumedRows) return resumedRows;
-
-            await page.waitForSelector(ROUTE_SELECTOR, { state: 'visible', timeout: ACTION_TIMEOUT_MS });
-            console.log('Booking page elements are stable. Starting checks.');
-        } finally {
-            releaseStartupGate();
+            await page.waitForSelector('#email', { state: 'visible', timeout: 6000 });
+            needLogin = true;
+        } catch (e) {
+            needLogin = false;
         }
+
+        if (needLogin) {
+            await page.fill('#email', USERNAME);
+            await page.fill('#password', PASSWORD);
+            await Promise.all([
+                page.waitForURL('**/home', { timeout: ACTION_TIMEOUT_MS }),
+                page.click('#regi_continue')
+            ]);
+            console.log('Login attempt successful.');
+        } else {
+            console.log('Already logged in.');
+        }
+
+        if (!page.url().includes('/darshan')) {
+            await page.waitForSelector('#container', { state: 'visible', timeout: ACTION_TIMEOUT_MS });
+            await Promise.all([
+                page.waitForURL('**/darshan', { timeout: ACTION_TIMEOUT_MS }),
+                page.click('#container')
+            ]);
+        }
+        console.log('Navigated to Virtual-Q booking page.');
+
+        // Wishlist check: if an item is there and its slot is still available, finish that booking
+        // (click Proceed). Otherwise clear it and carry on with the normal flow.
+        const resumedRows = await clearWishlistIfPresent(page, () => resumeFromWishlistIfSlotAvailable(page, remaining));
+        if (resumedRows) return resumedRows;
+
+        await page.waitForSelector(ROUTE_SELECTOR, { state: 'visible', timeout: ACTION_TIMEOUT_MS });
+        console.log('Booking page elements are stable. Starting checks.');
     }
 
     // --- Resume from an existing wishlist item ---
@@ -933,11 +899,6 @@ function createBot(botId) {
         const wlTime = details['Time'] || '';
         const wlPilgrims = parseInt(details['No. of Pilgrims'], 10);
         console.log(`Wishlist has an item: date ${wlDate || '?'}, time ${wlTime || '?'}, pilgrims ${Number.isNaN(wlPilgrims) ? '?' : wlPilgrims}. Slot message: "${slotMsg || '(none)'}"`);
-        if (slotMsg) {
-            console.log(`❌ WISHLIST ERROR: "${slotMsg}"  (wishlist item: date ${wlDate || '?'}, time ${wlTime || '?'}, pilgrims ${Number.isNaN(wlPilgrims) ? '?' : wlPilgrims})`);
-            setStep(`Wishlist says: "${slotMsg}"`);
-            noteSiteMessage('wishlist', slotMsg, remaining, 'Wishlist item cannot be used');
-        }
 
         // 1) The wishlist date must be one of the dates set in the bot (the time slot is NOT compared).
         const matchedDate = matchWishlistDate(wlDate);
@@ -963,16 +924,6 @@ function createBot(botId) {
         try {
             const wishlistProceed = box.locator('button:has-text("Proceed")').first();
             await wishlistProceed.waitFor({ state: 'visible', timeout: ACTION_TIMEOUT_MS });
-            // The slot message can arrive a moment late: look once more right before clicking.
-            const lateMsg = await box.locator('#slotMsg').first().innerText({ timeout: 1000 })
-                .then((t) => t.replace(/\s+/g, ' ').trim()).catch(() => '');
-            if (lateMsg) {
-                console.log(`❌ WISHLIST ERROR (appeared before Proceed): "${lateMsg}". Not clicking Proceed; clearing the wishlist.`);
-                setStep(`Wishlist says: "${lateMsg}"`);
-                noteSiteMessage('wishlist', lateMsg, rows, 'Wishlist item cannot be used');
-                setStatus(rows, 'pending', { slot: '', date: '' });
-                return null; // caller clears it
-            }
             await checkoutFromProceed(page, wishlistProceed);
         } catch (err) {
             resumeFailedBefore = true; // next round: clear the wishlist and book normally
@@ -1041,77 +992,45 @@ function createBot(botId) {
     async function clearWishlistIfPresent(page, beforeClear) {
         console.log('--- CHECKING WISHLIST ---');
         try {
-            const box = page.locator('#wishlist-box').first();
-            await box.waitFor({ state: 'attached', timeout: ACTION_TIMEOUT_MS });
-
-            // The Angular app can render the outer wishlist shell before its API-backed
-            // content arrives. Do not interpret that initial shell as an empty wishlist.
-            await page.locator('#wishlist-box app-wishlist').waitFor({
-                state: 'attached', timeout: ACTION_TIMEOUT_MS
-            });
-            await page.waitForLoadState('networkidle', { timeout: 7000 }).catch(() => {});
-            await page.waitForFunction(() => {
-                const loader = document.querySelector('#wishlist-box #loader');
-                if (!loader) return false;
-                const style = getComputedStyle(loader);
-                return style.display === 'none' || style.visibility === 'hidden' ||
-                    loader.getAttribute('aria-hidden') === 'true';
-            }, { timeout: ACTION_TIMEOUT_MS }).catch(() => {});
-            // Let Angular finish the final change-detection pass after the loader closes.
-            await page.waitForTimeout(1200);
-
-            const clearBtn = page.locator('#wishlist-box button:has-text("Clear Wishlist")').first();
-            const hasItem = await clearBtn.isVisible().catch(() => false);
-
-            if (!hasItem && WISHLIST_DOUBLE_CHECK) {
-                await describeWishlist(page, 'first look after component load');
-                console.log('No wishlist item button yet. Refreshing once to verify the server-backed state...');
-                await page.reload({ waitUntil: 'domcontentloaded' });
-                await page.waitForSelector('#wishlist-box app-wishlist', { state: 'attached', timeout: ACTION_TIMEOUT_MS });
-                await page.waitForLoadState('networkidle', { timeout: 7000 }).catch(() => {});
-                await page.waitForFunction(() => {
-                    const loader = document.querySelector('#wishlist-box #loader');
-                    if (!loader) return false;
-                    const style = getComputedStyle(loader);
-                    return style.display === 'none' || style.visibility === 'hidden' ||
-                        loader.getAttribute('aria-hidden') === 'true';
-                }, { timeout: ACTION_TIMEOUT_MS }).catch(() => {});
-                await page.waitForTimeout(1500);
+            // The wishlist box is part of the booking page. If it never appears, the page itself did
+            // not load (blank page / blocked), which is NOT the same as an empty wishlist.
+            try {
+                await page.waitForSelector('#wishlist-box', { state: 'attached', timeout: 10000 });
+            } catch (e) {
+                const title = await page.title().catch(() => '');
+                const text = await page.locator('body').innerText({ timeout: 3000 })
+                    .then((t) => t.replace(/\s+/g, ' ').trim().slice(0, 200)).catch(() => '');
+                throw new Error(`The booking page did not load (no wishlist box). Page title: "${title}". Page text: "${text || 'blank'}". The site may be blocking this browser.`);
             }
 
-            const found = await clearBtn.isVisible().catch(() => false);
-            if (!found) {
-                await describeWishlist(page, 'final after component load');
-                const htmlState = await box.evaluate((el) => {
-                    const loader = el.querySelector('#loader');
-                    const app = el.querySelector('app-wishlist');
-                    const visible = (node) => !!node && node.getClientRects().length > 0 &&
-                        getComputedStyle(node).display !== 'none' &&
-                        getComputedStyle(node).visibility !== 'hidden';
-                    return {
-                        appPresent: !!app,
-                        loaderPresent: !!loader,
-                        loaderVisible: visible(loader),
-                        text: (el.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 500),
-                        itemControls: [...el.querySelectorAll('button')].filter(visible).map((b) => (b.innerText || '').trim())
-                    };
-                }).catch(() => null);
+            // Same selector as the original script (.first() only guards against duplicates).
+            const clearBtn = page.locator('#wishlist-box button:has-text("Clear Wishlist")').first();
+            const appears = async (ms) => {
+                try { await clearBtn.waitFor({ state: 'visible', timeout: ms }); return true; } catch (e) { return false; }
+            };
 
-                const refused = slotApiDiagnostics.slice(-20).filter((l) =>
-                    /wish|cart/i.test(l) && (/ failed$/.test(l) || / [45]\d\d$/.test(l)));
-                if (refused.length) {
-                    throw new Error(`The wishlist/cart request failed (${refused[refused.length - 1]}). Wishlist state is unknown; refusing to call it empty.`);
+            let found = await appears(WISHLIST_WAIT_MS);
+
+            if (!found && WISHLIST_DOUBLE_CHECK) {
+                await describeWishlist(page, 'first look');
+                console.log('Wishlist looks empty. Reloading the page once to double-check...');
+                await page.reload();
+                await page.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => {});
+                found = await appears(WISHLIST_WAIT_MS);
+            }
+
+            if (!found) {
+                await describeWishlist(page, 'final');
+                // If the site refused / failed the wishlist request, "empty" is NOT trustworthy.
+                const refused = slotApiDiagnostics.slice(-15).filter((l) => /wish/i.test(l) && (/ failed$/.test(l) || / [45]\d\d$/.test(l)));
+                if (refused.length > 0) {
+                    throw new Error(`The site refused the wishlist request (${refused[refused.length - 1]}), so the wishlist could not be checked.`);
                 }
-                if (!htmlState || !htmlState.appPresent || !htmlState.loaderPresent || htmlState.loaderVisible) {
-                    throw new Error('Wishlist did not reach a verifiable loaded state. It may still be loading; refusing to report it empty.');
-                }
-                // Empty is accepted only after the Angular wishlist component exists,
-                // its loader is closed, and the page has settled after its data request.
-                console.log(`Wishlist verified empty (component loaded; loader hidden; visible controls: ${htmlState.itemControls.join(', ') || 'none'}).`);
+                console.log('Wishlist is empty. Continuing.');
                 return;
             }
 
-            console.log('⚠️ A wishlist item is present. Checking its slot before deciding whether to resume or clear it.');
+            // An item IS in the wishlist. The hook may decide to book it instead of clearing it.
             if (beforeClear) {
                 const handled = await beforeClear();
                 if (handled) return handled;
@@ -1119,8 +1038,8 @@ function createBot(botId) {
 
             await clearWishlistNow(page, clearBtn);
         } catch (err) {
-            if (!err.fromResume) console.log(`⚠️ Wishlist check/clear failed: ${err.message.split('\n')[0]}`);
-            throw err; // never continue booking while wishlist state is unknown
+            if (!err.fromResume) console.log(`⚠️ Wishlist clear failed: ${err.message.split('\n')[0]}`);
+            throw err; // restarts the round so we never continue with a stale wishlist
         }
     }
 
@@ -1497,114 +1416,34 @@ function createBot(botId) {
         return id;
     }
 
-    /** Waits until the page address (hash route) matches, e.g. /editPilgrim. */
-    const waitForRoute = (page, re, ms) => page.waitForFunction(
-        (src) => new RegExp(src, 'i').test(location.href), re.source, { timeout: ms || ACTION_TIMEOUT_MS });
-
-    /** Clicks normally; if the element is covered / has no size, clicks it directly inside the page. */
-    async function clickOrForce(locator, ms) {
-        try {
-            await locator.click({ timeout: ms || 3500 });
-        } catch (e) {
-            await locator.evaluate((el) => el.click());
-        }
-    }
-
-    /** Collects what the page is showing when a step fails: address, visible messages, invalid fields. */
-    async function editFailureDiagnostics(page, row, step) {
-        try {
-            const info = await page.evaluate(() => {
-                const vis = (el) => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
-                const texts = [...document.querySelectorAll('.error-msg, .text-danger, .alert, .mat-error, .invalid-feedback, .feedback_form .content')]
-                    .filter(vis).map((e) => (e.innerText || '').replace(/\s+/g, ' ').trim()).filter((t) => t && t !== '*');
-                const invalid = [...document.querySelectorAll('input.ng-invalid, select.ng-invalid')]
-                    .map((e) => `${e.name || e.id || e.tagName}${e.value ? '' : ' (empty)'}`);
-                const upd = [...document.querySelectorAll('button')].find((b) => /^\s*update\s*$/i.test(b.innerText));
-                const idBox = document.querySelector('input[name="proofIdNum"]');
-                return {
-                    url: location.href,
-                    texts: [...new Set(texts)].slice(0, 6),
-                    invalid,
-                    update: upd ? `disabled=${upd.disabled}` : 'not on this page',
-                    idBox: idBox ? `value="${idBox.value}" pattern="${idBox.getAttribute('pattern') || ''}" maxlength="${idBox.getAttribute('maxlength') || ''}"` : 'not on this page',
-                };
-            });
-            console.log(`   [edit diagnostics row ${row}, step "${step}"] page: ${info.url}`);
-            console.log(`   [edit diagnostics row ${row}] messages on screen: ${info.texts.length ? info.texts.join(' || ') : 'none'}`);
-            console.log(`   [edit diagnostics row ${row}] invalid fields: ${info.invalid.length ? info.invalid.join(', ') : 'none'} | Update button: ${info.update} | Photo ID Number box: ${info.idBox}`);
-            fs.mkdirSync('debug', { recursive: true });
-            const file = `debug/bot${botId}-editfail-row${row}-${Date.now()}.png`;
-            await page.screenshot({ path: file, fullPage: true, timeout: 5000 });
-            console.log(`   [edit diagnostics row ${row}] screenshot saved: ${file}`);
-            return info.texts.join(' || ');
-        } catch (e) {
-            console.log(`   [edit diagnostics] could not collect: ${e.message.split('\n')[0]}`);
-            return '';
-        }
-    }
-
-    /** Opens the account menu and waits for the Angular Pilgrim List table to render. */
-    async function openPilgrimList(page, mark) {
-        const isListRoute = () => /#\/pilgrimList(?:[/?]|$)/i.test(page.url());
-        if (!isListRoute()) {
-            mark('opening the account menu');
+    /** Opens the account menu and clicks "Pilgrim List" (the page only opens this way, not by address). */
+    async function openPilgrimList(page) {
+        if (!/pilgrimList/i.test(page.url())) {
             const menu = page.locator('span.nav-link.logout-name').first();
-            await menu.waitFor({ state: 'visible', timeout: ACTION_TIMEOUT_MS });
-            const item = page.locator('div[routerlink="/pilgrimList"]').first();
-
-            let opened = false;
-            for (let attempt = 1; attempt <= 3 && !opened; attempt++) {
-                try {
-                    if (attempt === 1) await clickOrForce(menu, 3500);
-                    else if (attempt === 2) await menu.evaluate((el) => el.click());
-                    else await menu.evaluate((el) => (el.parentElement || el).click());
-                } catch (e) { /* retry menu activation */ }
-                opened = await item.waitFor({ state: 'visible', timeout: 3000 }).then(() => true).catch(() => false);
-                if (!opened) console.log(`⚠️ Account menu did not expand on attempt ${attempt}/3.`);
+            await menu.waitFor({ state: 'attached', timeout: ACTION_TIMEOUT_MS });
+            try {
+                await menu.click({ timeout: 3000 });
+            } catch (e) {
+                await menu.evaluate((el) => el.click()); // the icon span can have no size; click it directly
             }
-            if (!opened) throw new Error('Account menu did not expose the Pilgrim List option.');
-
-            mark('clicking Pilgrim List');
-            await clickOrForce(item, 4000);
-            await waitForRoute(page, /pilgrimList/, ACTION_TIMEOUT_MS);
+            const item = page.locator('div[routerlink="/pilgrimList"]').first();
+            await item.waitFor({ state: 'visible', timeout: ACTION_TIMEOUT_MS });
+            await Promise.all([
+                page.waitForURL('**/pilgrimList', { timeout: ACTION_TIMEOUT_MS }),
+                item.click({ timeout: ACTION_TIMEOUT_MS }),
+            ]);
         }
-
-        mark('waiting for Pilgrim List table');
-        const rowSelector = '#table-wrapper tbody tr.mat-row:visible, mat-table mat-row:visible, tr.mat-mdc-row:visible';
-        const waitForRows = async (timeout) => page.waitForFunction((selector) => {
-            const rows = [...document.querySelectorAll(selector)];
-            return rows.some((row) => {
-                const style = getComputedStyle(row);
-                return style.display !== 'none' && style.visibility !== 'hidden' &&
-                    row.getClientRects().length > 0 && (row.innerText || '').trim().length > 0;
-            });
-        }, rowSelector, { timeout });
-
-        try {
-            await page.waitForSelector('app-root', { state: 'attached', timeout: ACTION_TIMEOUT_MS });
-            await page.waitForSelector('.heading_pilmas', { state: 'visible', timeout: ACTION_TIMEOUT_MS });
-            await waitForRows(Math.min(ACTION_TIMEOUT_MS, 12000));
-        } catch (firstError) {
-            // Angular can enter the route before its API-backed table is populated.
-            // Reload the same permitted route once, then wait for the dynamic rows again.
-            console.log(`⚠️ Pilgrim List route loaded but rows are not ready yet. Refreshing the list once: ${firstError.message.split('\n')[0]}`);
-            await page.reload({ waitUntil: 'domcontentloaded' });
-            await waitForRoute(page, /pilgrimList/, ACTION_TIMEOUT_MS);
-            await page.waitForSelector('.heading_pilmas', { state: 'visible', timeout: ACTION_TIMEOUT_MS });
-            await waitForRows(ACTION_TIMEOUT_MS);
-        }
-        console.log(`Opened the Pilgrim List page. Visible rows: ${await page.locator(rowSelector).count()}.`);
+        await page.waitForSelector('tr.mat-row, mat-row', { timeout: ACTION_TIMEOUT_MS });
+        console.log('Opened the Pilgrim List page.');
     }
 
     /**
      * Finds the row of a pilgrim (original row number) on the Pilgrim List page.
-     * The pilgrim is recognised by name / age / gender words remembered from the selection page.
-     * Photo ID words and numbers are IGNORED on purpose: the Pilgrim List shows the Photo ID type and a
-     * masked number, and after an edit the type is "Voter ID" instead of "Aadhaar", so they never match.
-     * Returns a locator or null.
+     * The pilgrim is recognised by the text remembered from the selection page (name, age ...);
+     * if nothing was remembered, the same row number is used. Returns a locator or null.
      */
     async function findPilgrimListRow(page, originalRow) {
-        const rows = page.locator('#table-wrapper tbody tr.mat-row:visible, mat-table mat-row:visible, tr.mat-mdc-row:visible');
+        const rows = page.locator('tr.mat-row, mat-row');
         const count = await rows.count();
         const texts = [];
         for (let i = 0; i < count; i++) texts.push(normalizeText(await rows.nth(i).innerText().catch(() => '')));
@@ -1618,44 +1457,28 @@ function createBot(botId) {
             return null;
         }
 
-        const IGNORE = new Set(['edit', 'delete', 'view', 'action', 'actions', 'aadhaar', 'aadhar', 'adhar', 'voter', 'passport', 'id', 'photo', 'type', 'number', 'select']);
-        const wordsOf = (t) => [...new Set(String(t).split(/[^a-z0-9]+/).filter((w) =>
-            w.length >= 2 && !IGNORE.has(w) && !(/\d/.test(w) && w.length >= 6) && !/^x+\d*$/.test(w)))];
-        const identWords = wordsOf(identity);
-
+        // Score each list row by how many of ITS words (name, age, gender ...) appear in the text saved
+        // for this pilgrim on the selection page. (The saved text can contain extra words, so the row's
+        // own words are the reliable side.)
+        const ignore = new Set(['edit', 'delete', 'view', 'action', 'actions']);
+        const wordsOf = (t) => [...new Set(String(t).split(/[^a-z0-9]+/).filter((w) => w.length >= 2 && !ignore.has(w)))];
         const scoreOf = (t) => {
-            const rowWords = wordsOf(t);
-            const matched = rowWords.filter((w) => identWords.includes(w));
-            const denom = Math.min(rowWords.length, identWords.length);
-            const hasName = matched.some((w) => w.length >= 3 && /[a-z]/.test(w));
-            return denom && hasName ? matched.length / denom : 0;
+            const words = wordsOf(t);
+            return words.length ? words.filter((w) => identity.includes(w)).length / words.length : 0;
         };
 
         const scores = texts.map(scoreOf);
         const bestScore = Math.max(0, ...scores);
-        if (bestScore < 0.5) {
-            console.log(`⚠️ No Pilgrim List row matches pilgrim row ${originalRow}. Saved text: "${identity.slice(0, 80)}"`);
-            texts.slice(0, 8).forEach((t, i) => console.log(`   list row ${i + 1}: "${t.slice(0, 80)}" (match ${Math.round(scores[i] * 100)}%)`));
-            return null;
-        }
+        if (bestScore < 0.6) return null;
         const winners = scores.map((sc, i) => (sc === bestScore ? i : -1)).filter((i) => i >= 0);
+        // several equally good rows: prefer the same row number, otherwise the first one
         const best = winners.includes(originalRow - 1) ? originalRow - 1 : winners[0];
         console.log(`Pilgrim row ${originalRow} is row ${best + 1} on the Pilgrim List (match ${Math.round(bestScore * 100)}%).`);
         return rows.nth(best);
     }
 
-    /** Text of the visible error messages on the edit page (empty string if none). */
-    async function visibleEditErrors(page) {
-        return page.evaluate(() => {
-            const vis = (el) => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
-            return [...new Set([...document.querySelectorAll('.error-msg, .text-danger, .mat-error, .invalid-feedback')]
-                .filter(vis).map((e) => (e.innerText || '').replace(/\s+/g, ' ').trim()).filter((t) => t && t !== '*'))].join(' || ');
-        }).catch(() => '');
-    }
-
     /** On the edit page: Photo ID Type = Voter ID, a new random Voter ID number, Update, OK. */
-    async function changePhotoIdToVoterId(page, mark) {
-        mark('selecting Voter ID');
+    async function changePhotoIdToVoterId(page) {
         const typeSelect = page.locator('select[name="proofId"]').first();
         await typeSelect.waitFor({ state: 'visible', timeout: ACTION_TIMEOUT_MS });
 
@@ -1664,97 +1487,52 @@ function createBot(botId) {
         } catch (e) {
             await typeSelect.selectOption({ label: 'Voter ID' });
         }
-        const chosen = await typeSelect.evaluate((el) => (el.options[el.selectedIndex] && el.options[el.selectedIndex].text.trim()) || '');
+        const chosen = await typeSelect.evaluate((el) => el.options[el.selectedIndex] && el.options[el.selectedIndex].text.trim());
         console.log(`Photo ID Type selected: ${chosen}`);
-        if (!/voter/i.test(chosen)) throw new Error(`Photo ID Type is still "${chosen || 'empty'}" after selecting Voter ID.`);
-        await page.waitForTimeout(700); // the page re-draws the number box after the type changes
 
-        // Up to 3 tries: the site may refuse a number (already used / not valid); each try uses a NEW random number.
-        let lastPopup = '';
-        for (let attempt = 1; attempt <= 3; attempt++) {
-            mark('typing the Voter ID number');
-            const voterId = randomVoterId();
-            const numberInput = page.locator('input[name="proofIdNum"]').first();
-            await numberInput.waitFor({ state: 'visible', timeout: ACTION_TIMEOUT_MS });
-            await numberInput.click({ timeout: 3000 }).catch(() => {});
-            await numberInput.fill('');
-            await numberInput.fill(voterId);
-            let typed = (await numberInput.inputValue()).toUpperCase();
-            if (typed !== voterId) {
-                await numberInput.fill('');
-                await numberInput.pressSequentially(voterId, { delay: 40 });
-                typed = (await numberInput.inputValue()).toUpperCase();
-            }
-            if (typed !== voterId) throw new Error(`The Photo ID Number box did not accept "${voterId}" (it shows "${typed}").`);
-            await numberInput.press('Tab'); // blur so the page validates the new number
-            console.log(`Photo ID Number entered: ${voterId} (try ${attempt}/3)`);
+        const voterId = randomVoterId();
+        const numberInput = page.locator('input[name="proofIdNum"]').first();
+        await numberInput.waitFor({ state: 'visible', timeout: ACTION_TIMEOUT_MS });
+        await numberInput.fill(voterId);
+        await numberInput.press('Tab'); // blur so the page validates the new number
+        console.log(`Photo ID Number entered: ${voterId}`);
 
-            mark('clicking Update');
-            const updateBtn = page.locator('button#regi_continue:has-text("Update")').first();
-            await updateBtn.waitFor({ state: 'visible', timeout: ACTION_TIMEOUT_MS });
-            await updateBtn.scrollIntoViewIfNeeded().catch(() => {});
-            for (let w = 0; w < 10 && (await updateBtn.isDisabled().catch(() => false)); w++) await page.waitForTimeout(300);
-            if (await updateBtn.isDisabled().catch(() => false)) {
-                throw new Error(`The Update button stays disabled. Site says: ${(await visibleEditErrors(page)) || 'nothing visible'}`);
-            }
-            await clickOrForce(updateBtn, 3500);
+        await page.locator('button#regi_continue:has-text("Update")').first().click({ timeout: ACTION_TIMEOUT_MS });
 
-            // Popup: "Pilgrim Details has been updated successfully."  -> OK
-            mark('waiting for the Update result popup');
-            const popup = page.locator('.feedback_form').first();
-            const deadline = Date.now() + SLOW_WAIT_MS;
-            let shown = false;
-            while (Date.now() < deadline) {
-                if (STOPPED) throw new Error('Stopped');
-                if (await popup.isVisible().catch(() => false)) { shown = true; break; }
-                await page.waitForTimeout(300);
-            }
-            if (!shown) {
-                throw new Error(`No popup appeared ${SLOW_WAIT_MS / 1000}s after Update. Messages on screen: ${(await visibleEditErrors(page)) || 'none'}`);
-            }
-            const text = ((await popup.innerText()) || '').replace(/\s+/g, ' ').trim();
-            const okBtn = popup.locator('button:has-text("OK")').filter({ hasText: /^\s*ok\s*$/i }).first();
-
-            if (/updated successfully/i.test(text)) {
-                console.log(`✅ ${text.slice(0, 100)}`);
-                mark('clicking OK');
-                await clickOrForce(okBtn, ACTION_TIMEOUT_MS);
-                await popup.waitFor({ state: 'hidden', timeout: ACTION_TIMEOUT_MS }).catch(() => {});
-                return voterId;
-            }
-
-            lastPopup = text.slice(0, 200);
-            console.log(`⚠️ The site did not accept the update (try ${attempt}/3). Popup says: "${lastPopup}"`);
-            await clickOrForce(okBtn, ACTION_TIMEOUT_MS).catch(() => {});
-            await popup.waitFor({ state: 'hidden', timeout: 5000 }).catch(() => {});
+        // Popup: "Pilgrim Details has been updated successfully."  -> OK
+        const popup = page.locator('.feedback_form').first();
+        await popup.waitFor({ state: 'visible', timeout: SLOW_WAIT_MS });
+        const text = ((await popup.innerText()) || '').replace(/\s+/g, ' ').trim();
+        if (!/updated successfully/i.test(text)) {
+            throw new Error(`The site did not confirm the update. Popup says: ${text.slice(0, 200)}`);
         }
-        throw new Error(`The site refused the Voter ID update 3 times. Last popup: "${lastPopup}"`);
+        const shown = ((await popup.locator('.content').first().innerText().catch(() => '')) || text).replace(/\s+/g, ' ').trim();
+        console.log(`✅ ${shown.slice(0, 100)}`);
+        await popup.locator('button:has-text("OK")').filter({ hasText: /^\s*ok\s*$/i }).first().click({ timeout: ACTION_TIMEOUT_MS });
+        await popup.waitFor({ state: 'hidden', timeout: ACTION_TIMEOUT_MS }).catch(() => {});
+        return voterId;
     }
 
     /**
      * Changes the Photo ID of every given pilgrim (original row numbers).
-     * Returns { edited: [rows], removed: [rows], failed: [rows], reasons: { row: "step: message" } }
+     * Returns { edited: [rows], removed: [rows], failed: [rows] }
      *   edited  - Photo ID changed to a new Voter ID
      *   removed - NO Edit button on the Pilgrim List (that pilgrim is already booked / has a transaction):
      *             not edited, and to be dropped from this bot's booking list
-     *   failed  - something went wrong for this pilgrim; reasons[row] says at WHICH STEP and why
+     *   failed  - something went wrong for this pilgrim (not found, update refused ...)
      */
     async function changePilgrimDetails(page, rows) {
-        const result = { edited: [], removed: [], failed: [], reasons: {} };
+        const result = { edited: [], removed: [], failed: [] };
         for (const row of rows) {
             if (STOPPED) throw new Error('Stopped');
-            let step = 'starting';
-            const mark = (s) => { step = s; setStep(`Editing pilgrim row ${row}: ${s}`); };
             try {
                 console.log(`--- CHANGING DETAILS OF PILGRIM ROW ${row} ---`);
-                await openPilgrimList(page, mark);
+                await openPilgrimList(page);
 
-                mark('finding the pilgrim on the list');
                 const listRow = await findPilgrimListRow(page, row);
                 if (!listRow) {
                     console.log(`⚠️ Pilgrim row ${row} was not found on the Pilgrim List. Not edited.`);
                     result.failed.push(row);
-                    result.reasons[row] = 'finding the pilgrim on the list: no matching row';
                     continue;
                 }
 
@@ -1766,25 +1544,17 @@ function createBot(botId) {
                 }
 
                 // The edit page only opens by clicking Edit (it cannot be opened by address).
-                mark('clicking Edit');
-                await editButton.scrollIntoViewIfNeeded().catch(() => {});
-                await clickOrForce(editButton, 4000);
-                let onEditPage = await waitForRoute(page, /editPilgrim/, 6000).then(() => true).catch(() => false);
-                if (!onEditPage) {
-                    console.log('⚠️ The Edit page did not open after the first click. Clicking Edit directly in the page...');
-                    await editButton.evaluate((el) => el.click());
-                    await waitForRoute(page, /editPilgrim/, ACTION_TIMEOUT_MS);
-                }
+                await Promise.all([
+                    page.waitForURL('**/editPilgrim', { timeout: ACTION_TIMEOUT_MS }),
+                    editButton.click({ timeout: ACTION_TIMEOUT_MS }),
+                ]);
                 console.log('Opened the Edit Pilgrim page.');
 
-                await changePhotoIdToVoterId(page, mark);
+                await changePhotoIdToVoterId(page);
                 result.edited.push(row);
             } catch (e) {
-                const why = e.message.split('\n')[0];
-                console.log(`❌ EDIT FAILED for pilgrim row ${row} at step "${step}": ${why}`);
-                const onScreen = await editFailureDiagnostics(page, row, step);
+                console.log(`⚠️ Could not change the details of pilgrim row ${row}: ${e.message.split('\n')[0]}`);
                 result.failed.push(row);
-                result.reasons[row] = `${step}: ${why}${onScreen ? ` | page shows: ${onScreen}` : ''}`;
                 // go back to a known page so the next pilgrim starts clean
                 await page.goto('https://sabarimalaonline.org/#/darshan').catch(() => {});
             }

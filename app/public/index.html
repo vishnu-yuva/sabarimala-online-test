@@ -138,12 +138,6 @@ function panelHTML(n){const p=`b${n}-`;return `
 <textarea id="${p}slots" rows="3" placeholder="05:00 - 06:00"></textarea>
 <p class="hint">Write the time exactly as the site shows it. If none has seats, the attempt restarts.</p></div>
 
-<h2 style="margin-top:22px">Pilgrims per booking</h2>
-<label style="display:flex;gap:8px;align-items:center;font-weight:600"><input type="checkbox" id="${p}pca" checked> Auto count (default)</label>
-<p class="hint">On: books as many pilgrims as the slot has seats for, at most 5 at a time. Off: you choose the number below. The bot then waits until a slot has that many free seats and books exactly that many at a time.</p>
-<div id="${p}pcBox" hidden><label for="${p}pcn">Pilgrims per booking (1 to 5)</label>
-<input id="${p}pcn" type="number" min="1" max="5" value="5"></div>
-
 <details><summary>More settings</summary>
 <div class="row"><div><label for="${p}mr">Retries before the cool-down</label><input id="${p}mr" type="number" min="1" value="5"></div>
 <div><label for="${p}rd">Wait between retries (sec)</label><input id="${p}rd" type="number" min="1" value="5"></div>
@@ -203,7 +197,6 @@ function collect(n,forSave){const p=`b${n}-`;return{
  overrides:[...$(p+'ovs').children].map(d=>({row:+d.querySelector('.r').value,name:d.querySelector('.n').value.trim(),age:d.querySelector('.a').value.trim(),relation:d.querySelector('.l').value})).filter(o=>o.row),
  slotMode:document.querySelector(`[name="${p}sm"]:checked`).value,slots:$(p+'slots').value,
  routeValue:$(p+'rv').value,maxRetries:$(p+'mr').value,retryDelaySec:$(p+'rd').value,cooldownSec:$(p+'cd').value,
- autoCount:$(p+'pca').checked,fixedCount:$(p+'pcn').value,
  headless:!$(p+'show').checked,useInstalledChrome:$(p+'chrome').checked}}
 
 const save=n=>{try{localStorage.setItem('sabari.bot.'+n,JSON.stringify(collect(n,true)))}catch(e){}};
@@ -217,7 +210,6 @@ function restore(n){const p=`b${n}-`;let s={};
  if(s.slotMode==='particular'){document.querySelector(`[name="${p}sm"][value=particular]`).checked=true;$(p+'slotBox').hidden=false}
  $(p+'slots').value=s.slots||'';
  $(p+'mr').value=s.maxRetries||5;$(p+'rd').value=s.retryDelaySec||5;$(p+'cd').value=s.cooldownSec||60;$(p+'rv').value=s.routeValue||'1';
- $(p+'pca').checked=s.autoCount!==false;$(p+'pcn').value=s.fixedCount||5;$(p+'pcBox').hidden=$(p+'pca').checked;
  $(p+'show').checked=s.headless===false;$(p+'chrome').checked=!!s.useInstalledChrome}
 
 function wireBot(n){
@@ -225,8 +217,7 @@ function wireBot(n){
   $(p+'name').value=nm(n);
   $(p+'addDate').onclick=()=>addDate(n);$(p+'addOv').onclick=()=>addOv(n);
   document.querySelectorAll(`[name="${p}sm"]`).forEach(r=>r.onchange=()=>{$(p+'slotBox').hidden=document.querySelector(`[name="${p}sm"]:checked`).value!=='particular';save(n)});
-  ['u','rows','nn','na','nr','slots','mr','rd','cd','rv','show','chrome','pcn'].forEach(i=>$(p+i).addEventListener('input',()=>save(n)));
-  $(p+'pca').onchange=()=>{$(p+'pcBox').hidden=$(p+'pca').checked;save(n)};
+  ['u','rows','nn','na','nr','slots','mr','rd','cd','rv','show','chrome'].forEach(i=>$(p+i).addEventListener('input',()=>save(n)));
   $(p+'name').addEventListener('input',()=>{const b=botList.find(x=>x.id===n);if(b){b.name=$(p+'name').value.trim().slice(0,40)||('Bot '+n);saveList();applyName(n)}});
   $(p+'name').addEventListener('change',()=>fetch(`/api/bots/${n}/name`,json('POST',{name:nm(n)})).catch(()=>{}));
   $(p+'go').onclick=()=>startBot(n);

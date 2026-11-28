@@ -343,7 +343,6 @@ function createBot(botId) {
     //                     otherwise the slot with the most seats).
     //   0 = PARTICULAR -> script picks only from SLOT_PREFERENCES below.
     let AUTO_SLOT_SELECTION = 1;
-    let FIXED_PILGRIM_COUNT = 0; // 0 = Auto (as many as the slot has seats for, max 5). N = wait until a slot has N free seats, then book exactly N
 
     // Used only when AUTO_SLOT_SELECTION = 0. Write the time exactly as the site shows it.
     // Put your most preferred slot FIRST; the first one that has seats is selected.
@@ -638,18 +637,6 @@ function createBot(botId) {
 
                         // Site said "pending booking for the same slot / quota not available":
                         // stay in this browser and retry from date selection (no new login).
-                        // Fixed pilgrim count and no slot has enough free seats yet: keep checking (same browser,
-                        // reload the page and select the date again). This is waiting, not a failure.
-                        if (err && err.waitForSeats) {
-                            pendingStreak = 0;
-                            setStatus(remaining, 'pending', { slot: '', date: '' });
-                            setStep(`Round ${round}: waiting for ${err.wantedSeats} free seat(s) in a slot (best now: ${err.bestSeats})`);
-                            console.log(`⏳ ${err.message} Checking again in ${Math.max(RETRY_DELAY_MS, 3000) / 1000}s (same browser, no new login)...`);
-                            nextFromDate = true;
-                            await sleep(Math.max(RETRY_DELAY_MS, 3000));
-                            continue;
-                        }
-
                         if (err && err.restartFromDate) pendingStreak++; else pendingStreak = 0;
                         if (err && err.restartFromDate && pendingStreak >= PENDING_STREAK_MAX) {
                             console.log(`🔄 The same site message came ${pendingStreak} times in a row. Restarting from LOGIN with a fresh session instead of retrying the same page.`);
@@ -849,32 +836,18 @@ function createBot(botId) {
 
         // Route + slot. The slot's availability decides how many pilgrims we can book now.
         setStep(`Round ${progress.round}: selecting route and time slot`);
-        // Auto: as many as the slot has seats for (max 5). Fixed: exactly N (fewer only for the last few pilgrims),
-        // and the bot WAITS until a slot has that many free seats.
-        const wantedNow = FIXED_PILGRIM_COUNT
-            ? Math.min(FIXED_PILGRIM_COUNT, remaining.length)
-            : Math.min(remaining.length, MAX_PILGRIMS_PER_BOOKING);
-        const slot = await selectRouteAndSlot(page, wantedNow, !!FIXED_PILGRIM_COUNT);
+        const slot = await selectRouteAndSlot(page, Math.min(remaining.length, MAX_PILGRIMS_PER_BOOKING));
         if (!slot.ok) {
-            if (slot.waitForSeats) {
-                const w = new Error(`Waiting for a slot with ${wantedNow} free seat(s) (best slot now: ${slot.bestSeats}).`);
-                w.waitForSeats = true;
-                w.wantedSeats = wantedNow;
-                w.bestSeats = slot.bestSeats;
-                throw w;
-            }
             throw new Error('Failed to select a slot after route selection.');
         }
 
-        const countThisRound = FIXED_PILGRIM_COUNT ? wantedNow : Math.min(slot.availability, remaining.length, MAX_PILGRIMS_PER_BOOKING);
+        const countThisRound = Math.min(slot.availability, remaining.length, MAX_PILGRIMS_PER_BOOKING);
         const rowsThisRound = remaining.slice(0, countThisRound);
         lastSlot = slot.time || '';
         setStatus(rowsThisRound, 'booking', { slot: lastSlot, date: lastDate });
         setStep(`Round ${progress.round}: booking ${rowsThisRound.length} pilgrim(s) in slot ${lastSlot || '?'}`);
 
-        if (FIXED_PILGRIM_COUNT) {
-            console.log(`ℹ️ Fixed count: booking exactly ${countThisRound} pilgrim(s) (rows ${rowsThisRound.join(', ')}); the slot shows ${slot.availability} seat(s).`);
-        } else if (countThisRound < remaining.length) {
+        if (countThisRound < remaining.length) {
             const why = slot.availability < Math.min(remaining.length, MAX_PILGRIMS_PER_BOOKING)
                 ? `only ${slot.availability} seat(s) available`
                 : `at most ${MAX_PILGRIMS_PER_BOOKING} pilgrims can be booked at a time (${slot.availability} seat(s) available)`;
@@ -1584,7 +1557,7 @@ function createBot(botId) {
      *  - If no slot is big enough, picks the slot with the MOST seats (partial booking).
      * Returns { ok, availability } where availability is the seat count of the chosen slot.
      */
-    async function selectRouteAndSlot(page, neededCount, strict) {
+    async function selectRouteAndSlot(page, neededCount) {
         console.log('--- STARTING ROUTE SELECTION ---');
         slotApiDiagnostics = [];
 
@@ -1631,7 +1604,7 @@ function createBot(botId) {
             const usable = slotInfo.filter(s => s.seats === null || s.seats > 0);
             if (usable.length === 0) {
                 console.log('⚠️ Route selected, but every slot has 0 seats.');
-                return { ok: false, availability: 0, waitForSeats: !!strict, bestSeats: 0 };
+                return { ok: false, availability: 0 };
             }
 
             let chosen = null;
@@ -1639,10 +1612,6 @@ function createBot(botId) {
             if (AUTO_SLOT_SELECTION === 1) {
                 // AUTO: first slot that fits everyone; otherwise the slot with the most seats
                 chosen = usable.find(s => s.seats === null || s.seats >= neededCount);
-                if (!chosen && strict) {
-                    const best = usable.reduce((b, s) => Math.max(b, s.seats || 0), 0);
-                    return { ok: false, availability: 0, waitForSeats: true, bestSeats: best };
-                }
                 if (!chosen) {
                     chosen = usable.reduce((best, s) => (s.seats > best.seats ? s : best), usable[0]);
                 }
@@ -1653,10 +1622,6 @@ function createBot(botId) {
                 const norm = (t) => String(t).replace(/\s+/g, '');
                 for (const wanted of SLOT_PREFERENCES) {
                     const match = usable.find(s => norm(s.time) === norm(wanted));
-                    if (match && strict && match.seats !== null && match.seats < neededCount) {
-                        console.log(`ℹ️ Slot "${wanted}" has ${match.seats} seat(s) but ${neededCount} are needed.`);
-                        continue;
-                    }
                     if (match) {
                         chosen = match;
                         break;
@@ -1664,8 +1629,8 @@ function createBot(botId) {
                     console.log(`ℹ️ Slot "${wanted}" is not available (missing or 0 seats).`);
                 }
                 if (!chosen) {
-                    console.log(strict ? `⚠️ None of the preferred slots has ${neededCount} free seat(s) yet.` : '⚠️ None of the preferred slots is available. Round will restart.');
-                    return { ok: false, availability: 0, waitForSeats: !!strict, bestSeats: usable.reduce((b, s) => Math.max(b, s.seats || 0), 0) };
+                    console.log('⚠️ None of the preferred slots is available. Round will restart.');
+                    return { ok: false, availability: 0 };
                 }
             }
 
@@ -2677,11 +2642,6 @@ function createBot(botId) {
         NOMINEE_OVERRIDES = cfg.overrides || {};
         ROUTE_VALUE = cfg.routeValue || '1';
         AUTO_SLOT_SELECTION = cfg.slotMode === 'auto' ? 1 : 0;
-        {
-            const fixed = Math.floor(Number(cfg.fixedCount));
-            FIXED_PILGRIM_COUNT = cfg.autoCount === false && fixed >= 1 ? Math.min(fixed, MAX_PILGRIMS_PER_BOOKING) : 0;
-            console.log(FIXED_PILGRIM_COUNT ? `Pilgrim count: FIXED at ${FIXED_PILGRIM_COUNT} per booking (waits until a slot has ${FIXED_PILGRIM_COUNT} free seats).` : `Pilgrim count: AUTO (as many as the slot has seats for, at most ${MAX_PILGRIMS_PER_BOOKING} at a time).`);
-        }
         SLOT_PREFERENCES = cfg.slots || [];
         MAX_RETRIES = cfg.maxRetries || 5;
         RETRY_DELAY_MS = (cfg.retryDelaySec || 5) * 1000;

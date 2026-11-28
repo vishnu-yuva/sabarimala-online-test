@@ -134,11 +134,7 @@ function validate(b) {
     }
     const slots = String(b.slots || '').split('\n').map((s) => s.trim()).filter(Boolean);
     if (b.slotMode === 'particular' && !slots.length) err.push('Add at least one preferred slot, or switch to Auto.');
-    const autoCount = b.autoCount !== false;
-    const fixedCount = Math.floor(Number(b.fixedCount));
-    if (!autoCount && !(fixedCount >= 1 && fixedCount <= 5)) err.push('Pilgrims per booking must be a whole number from 1 to 5 (or switch Auto count on).');
     return { err, cfg: {
-        autoCount, fixedCount: autoCount ? 0 : fixedCount,
         username: b.username, password: b.password, dates, pilgrimRows: rows,
         nominee: { name: (b.nominee || {}).name, age: String((b.nominee || {}).age), relation: (b.nominee || {}).relation },
         overrides, slotMode: b.slotMode === 'particular' ? 'particular' : 'auto', slots,
